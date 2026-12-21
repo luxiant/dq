@@ -1,4 +1,4 @@
 /.agents
+/docs/build_reports/
 ENTRY_CARD_*.json
 IMPLEMENTATION_PLAN_*.md
-.env
