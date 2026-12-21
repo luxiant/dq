@@ -1,0 +1,199 @@
+{
+    "schema_version": "0.1.0-phase0a",
+    "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "D-006",
+        "D-007"
+    ],
+    "config": {
+        "miracl_allowed": true,
+        "mmarco_allowed": false,
+        "student_num_layers": 12,
+        "student_hidden_dim": 768,
+        "student_ffn_dim": 3072,
+        "subblock_size": 32,
+        "superblock_size": 256,
+        "layer_policy_examples": {
+            "embedding": "Q4_K",
+            "attention_layer_0": "Q4_K",
+            "attention_layer_9": "Q4_K",
+            "ffn_layer_1": "Q4_K",
+            "ffn_layer_7": "Q3_K",
+            "norm_layer_4": "FP32"
+        }
+    },
+    "quantization": {
+        "inputs": [
+            -1.35,
+            -0.6,
+            -0.15,
+            0.0,
+            0.2,
+            0.55,
+            1.05,
+            1.4
+        ],
+        "lsq_step": 0.15,
+        "seq_alpha": 0.9,
+        "q4_k": {
+            "bounds": [
+                -8,
+                7
+            ],
+            "outputs": [
+                -1.2,
+                -0.6,
+                -0.15,
+                0.0,
+                0.15,
+                0.6,
+                1.05,
+                1.05
+            ],
+            "ste_mask": [
+                false,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false
+            ]
+        },
+        "q3_k": {
+            "bounds": [
+                -4,
+                3
+            ],
+            "outputs": [
+                -0.6,
+                -0.6,
+                -0.15,
+                0.0,
+                0.15,
+                0.45,
+                0.45,
+                0.45
+            ],
+            "ste_mask": [
+                false,
+                true,
+                true,
+                true,
+                true,
+                false,
+                false,
+                false
+            ]
+        },
+        "q2_k": {
+            "scheme": "SEQ",
+            "outputs": [
+                -0.9,
+                -0.9,
+                -0.3,
+                0.3,
+                0.3,
+                0.3,
+                0.9,
+                0.9
+            ],
+            "ste_mask": [
+                false,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                false
+            ]
+        }
+    },
+    "distillation_loss": {
+        "pos_idx": 0,
+        "tau_kd": 0.05,
+        "false_negative_margin": 0.1,
+        "qwen3_raw_scores": [
+            0.78,
+            0.9,
+            0.76,
+            0.42,
+            0.3
+        ],
+        "bgem3_raw_scores": [
+            18.0,
+            22.0,
+            17.5,
+            8.0,
+            6.0
+        ],
+        "combined_teacher_scores": [
+            0.775,
+            1.0,
+            0.742708,
+            0.1625,
+            0.0
+        ],
+        "student_scores": [
+            0.74,
+            0.81,
+            0.69,
+            0.35,
+            0.22
+        ],
+        "false_negative_mask": [
+            false,
+            true,
+            false,
+            false,
+            false
+        ],
+        "gor_off_diagonal_pair_count": 6,
+        "sd_kl_loss": 0.224365,
+        "masked_infonce_loss": 0.313583,
+        "gor_loss": 0.031667,
+        "total_distill_loss": 0.541115
+    },
+    "sharding": {
+        "multinomial_alpha": 0.5,
+        "top_k_candidates": 16,
+        "sample_sha256_prefix_nat": 9876543210123,
+        "num_shards": 8,
+        "assigned_shard_id": 3
+    },
+    "checkpoint": {
+        "resumed_cursor_after_failed_save": {
+            "step": 100,
+            "epoch": 0,
+            "shard_id": 2,
+            "record_offset": 480
+        },
+        "resumed_cursor_after_atomic_commit": {
+            "step": 150,
+            "epoch": 0,
+            "shard_id": 3,
+            "record_offset": 128
+        },
+        "merged_master_weights_alpha_0_5": [
+            0.25,
+            -0.3,
+            0.7
+        ],
+        "merged_quant_scales_alpha_0_5": [
+            0.14,
+            0.095
+        ],
+        "merged_cursor": {
+            "step": 150,
+            "epoch": 0,
+            "shard_id": 3,
+            "record_offset": 128
+        }
+    }
+}

@@ -2,3 +2,45 @@
 /docs/build_reports/
 ENTRY_CARD_*.json
 IMPLEMENTATION_PLAN_*.md
+
+# Scratch, temporary outputs, and secrets
+/tmp/
+tmp/
+.env
+.env.*
+
+# Datasets, shards, and checkpoints
+/data/
+data/
+/shards/
+shards/
+/checkpoints/
+checkpoints/
+/artifacts/
+artifacts/
+
+# Model weights and binary shard payloads
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.gguf
+*.onnx
+*.npz
+*.npy
+*.parquet
+*.arrow
+
+# Lean 4 build artifacts
+formal/.lake/
+.lake/
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/

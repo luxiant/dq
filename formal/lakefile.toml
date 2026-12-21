@@ -1,0 +1,14 @@
+name = "dq_embedder"
+version = "0.1.0"
+defaultTargets = ["DqEmbedder", "dq_oracle"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "DqEmbedder"
+
+[[lean_exe]]
+name = "dq_oracle"
+root = "Main"

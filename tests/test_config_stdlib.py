@@ -1,0 +1,119 @@
+"""표준 라이브러리 전용 TOML 설정 및 도메인 제약 검증 테스트."""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+import tomllib
+import unittest
+
+from dq_embedder.config import (
+    is_allowed_dataset,
+    is_superblock_aligned,
+    load_phase0_config,
+    parse_phase0_config,
+    validate_superblock_dim,
+)
+
+REPO_ROOT: Path = Path(__file__).resolve().parents[1]
+DEFAULT_CONFIG_PATH: Path = REPO_ROOT / "configs" / "phase0_default.toml"
+
+
+class Phase0ConfigStdlibTests(unittest.TestCase):
+    def _load_raw_default_dict(self) -> dict[str, object]:
+        with DEFAULT_CONFIG_PATH.open("rb") as stream:
+            return tomllib.load(stream)
+
+    def test_load_default_phase0_config(self) -> None:
+        config = load_phase0_config(DEFAULT_CONFIG_PATH)
+        self.assertEqual(config.model.student_name, "Alibaba-NLP/gte-multilingual-base")
+        self.assertEqual(config.model.num_layers, 12)
+        self.assertEqual(config.model.hidden_dim, 768)
+        self.assertEqual(config.model.ffn_dim, 3072)
+        self.assertEqual(config.model.pooling_mode, "cls")
+
+        self.assertEqual(config.quantization.subblock_size, 32)
+        self.assertEqual(config.quantization.superblock_size, 256)
+        self.assertEqual(config.quantization.embedding_scheme, "Q4_K")
+        self.assertEqual(config.quantization.attention_scheme, "Q4_K")
+        self.assertEqual(config.quantization.late_ffn_scheme, "Q3_K")
+        self.assertEqual(config.quantization.norm_scheme, "FP32")
+
+        self.assertAlmostEqual(config.loss.tau_kd, 0.05)
+        self.assertAlmostEqual(config.loss.false_negative_margin, 0.1)
+        self.assertAlmostEqual(config.loss.weight_sd_kl, 1.0)
+        self.assertAlmostEqual(config.loss.weight_masked_infonce, 1.0)
+        self.assertAlmostEqual(config.loss.weight_gor, 0.1)
+
+        self.assertEqual(config.data.dataset_name, "miracl")
+        self.assertAlmostEqual(config.data.multinomial_alpha, 0.5)
+        self.assertEqual(config.data.top_k_candidates, 16)
+
+    def test_reject_missing_required_key(self) -> None:
+        raw_config = self._load_raw_default_dict()
+        loss_section = copy.deepcopy(raw_config["loss"])
+        assert isinstance(loss_section, dict)
+        del loss_section["tau_kd"]
+        raw_config["loss"] = loss_section
+
+        with self.assertRaisesRegex(ValueError, "Missing required keys"):
+            parse_phase0_config(raw_config)
+
+    def test_reject_unknown_keys_fail_loud(self) -> None:
+        raw_top = self._load_raw_default_dict()
+        raw_top["unexpected_section"] = {"flag": 1}
+        with self.assertRaisesRegex(ValueError, "Unknown configuration keys"):
+            parse_phase0_config(raw_top)
+
+        raw_nested = self._load_raw_default_dict()
+        quant_section = copy.deepcopy(raw_nested["quantization"])
+        assert isinstance(quant_section, dict)
+        quant_section["typo_step_size"] = 0.05
+        raw_nested["quantization"] = quant_section
+        with self.assertRaisesRegex(ValueError, "Unknown configuration keys"):
+            parse_phase0_config(raw_nested)
+
+    def test_reject_disallowed_datasets(self) -> None:
+        self.assertTrue(is_allowed_dataset("miracl"))
+        self.assertFalse(is_allowed_dataset("mmarco"))
+        self.assertFalse(is_allowed_dataset("msmarco"))
+
+        for forbidden_name in ("mmarco", "mldr", "custom_corpus"):
+            raw_config = self._load_raw_default_dict()
+            data_section = copy.deepcopy(raw_config["data"])
+            assert isinstance(data_section, dict)
+            data_section["dataset_name"] = forbidden_name
+            raw_config["data"] = data_section
+            with self.assertRaisesRegex(ValueError, "Disallowed dataset"):
+                parse_phase0_config(raw_config)
+
+    def test_reject_unaligned_superblock_dimensions(self) -> None:
+        self.assertTrue(is_superblock_aligned(256))
+        self.assertTrue(is_superblock_aligned(768))
+        self.assertFalse(is_superblock_aligned(128))
+        self.assertFalse(is_superblock_aligned(0))
+        self.assertFalse(is_superblock_aligned(True))
+
+        with self.assertRaises(ValueError):
+            validate_superblock_dim(384, "bad_dim")
+
+        raw_config = self._load_raw_default_dict()
+        model_section = copy.deepcopy(raw_config["model"])
+        assert isinstance(model_section, dict)
+        model_section["hidden_dim"] = 640
+        raw_config["model"] = model_section
+        with self.assertRaisesRegex(ValueError, "superblock_size"):
+            parse_phase0_config(raw_config)
+
+    def test_reject_non_fp32_norm_scheme(self) -> None:
+        raw_config = self._load_raw_default_dict()
+        quant_section = copy.deepcopy(raw_config["quantization"])
+        assert isinstance(quant_section, dict)
+        quant_section["norm_scheme"] = "Q4_K"
+        raw_config["quantization"] = quant_section
+        with self.assertRaisesRegex(ValueError, "norm_scheme"):
+            parse_phase0_config(raw_config)
+
+
+if __name__ == "__main__":
+    unittest.main()
