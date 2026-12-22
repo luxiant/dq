@@ -138,6 +138,21 @@ class Phase0ConfigStdlibTests(unittest.TestCase):
         self.assertTrue(phase1_cfg.miracl_prep.cleanup_raw_corpus_after_filter)
         self.assertTrue(phase1_cfg.runtime.should_keep_fp32_master_and_hps)
 
+        self.assertEqual(phase1_cfg.teacher_extract.extract_split, "train")
+        self.assertEqual(phase1_cfg.teacher_extract.qwen_model_id, "Qwen/Qwen3-Embedding-4B")
+        self.assertEqual(phase1_cfg.teacher_extract.bge_model_id, "BAAI/bge-m3")
+        self.assertEqual(
+            phase1_cfg.teacher_extract.qwen_query_instruction,
+            "Given a web search query, retrieve relevant passages that answer the query",
+        )
+        self.assertEqual(phase1_cfg.teacher_extract.bge_mode_weights, (0.4, 0.2, 0.4))
+        self.assertEqual(phase1_cfg.teacher_extract.max_seq_length, 512)
+        self.assertEqual(phase1_cfg.teacher_extract.bge_batch_size, 16)
+        self.assertEqual(phase1_cfg.teacher_extract.qwen_batch_size, 8)
+        self.assertEqual(phase1_cfg.teacher_extract.shard_size, 256)
+        self.assertEqual(phase1_cfg.teacher_extract.dry_run_max_queries, 100)
+        self.assertEqual(phase1_cfg.teacher_extract.attn_implementation, "sdpa")
+
         auto_p0 = load_config(DEFAULT_CONFIG_PATH)
         auto_p1 = load_config(PHASE1_CJK_CONFIG_PATH)
         self.assertNotIsInstance(auto_p0, Phase1Config)
@@ -164,6 +179,22 @@ class Phase0ConfigStdlibTests(unittest.TestCase):
         raw_bad_hps["runtime"] = runtime_section
         with self.assertRaisesRegex(ValueError, "should_keep_fp32_master_and_hps"):
             parse_phase1_config(raw_bad_hps)
+
+        raw_bad_extract_key = self._load_raw_phase1_dict()
+        extract_section = copy.deepcopy(raw_bad_extract_key["teacher_extract"])
+        assert isinstance(extract_section, dict)
+        extract_section["unknown_param"] = 123
+        raw_bad_extract_key["teacher_extract"] = extract_section
+        with self.assertRaisesRegex(ValueError, "Unknown configuration keys"):
+            parse_phase1_config(raw_bad_extract_key)
+
+        raw_dev_extract = self._load_raw_phase1_dict()
+        dev_extract_sec = copy.deepcopy(raw_dev_extract["teacher_extract"])
+        assert isinstance(dev_extract_sec, dict)
+        dev_extract_sec["extract_split"] = "dev"
+        raw_dev_extract["teacher_extract"] = dev_extract_sec
+        with self.assertRaisesRegex(ValueError, "extract_split"):
+            parse_phase1_config(raw_dev_extract)
 
 
 if __name__ == "__main__":

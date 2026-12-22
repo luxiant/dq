@@ -1,6 +1,6 @@
 # DQ-embedder 설계 정본 (Architecture & Design Decisions)
 
-이 문서는 `DQ-embedder` 프로젝트의 확정 설계 결정(`D-001` ~ `D-008`)과 단계별 검증 실측 기록을 관리하는 단일 정본(Single Source of Truth)이다.
+이 문서는 `DQ-embedder` 프로젝트의 확정 설계 결정(`D-001` ~ `D-009`)과 단계별 검증 실측 기록을 관리하는 단일 정본(Single Source of Truth)이다.
 모든 `.agents/rules/` 규율 문서, `formal/` 순수 Lean 4 명세 및 `dq_oracle` JSON Reference Oracle, 그리고 후속 Python 구현은 본 문서를 기준으로 동기화한다.
 
 ---
@@ -107,9 +107,30 @@
 
 ---
 
+## D-009: Phase 1-B 오프라인 2교사 추출 규약
+
+- **추출 대상:** `train` 스플릿(`ko`, `ja`, `zh` 총 **5,657질의**)만 오프라인 교사 샤드로 추출한다(`dev` 스플릿 1,466질의는 평가 전용으로 분리 유지).
+- **2-Pass 순차 추출 (동시 상주 금지):**
+  1. **Pass 1 (`BAAI/bge-m3` 단독):** `BAAI/bge-m3`만 GPU에 로드해 후보군 하이브리드 점수(`bge_scores_fp32`)를 계산하고 중간 캐시에 원자적 저장한 뒤, 모델 참조 해제·`gc.collect()`·`torch.cuda.empty_cache()`·`torch.cuda.reset_peak_memory_stats()`로 VRAM을 완전 회수한다.
+  2. **Pass 2 (`Qwen/Qwen3-Embedding-4B` 단독):** `Qwen/Qwen3-Embedding-4B`만 단독 로드해 후보군 유사도 점수(`qwen_scores_fp32`)와 FP16 정규화 문서 벡터(`qwen_doc_vecs_fp16`)를 산출하고 Pass 1 캐시와 결합해 최종 2교사 샤드(JSONL 매니페스트 + `.safetensors`)로 원자적 저장한다. 두 교사 모델의 GPU 동시 상주는 절대 금지한다.
+- **문서 포맷 통일:** `title`이 비어 있지 않으면 `f"{title}\n{text}"`, 비어 있으면 `text`를 사용한다.
+- **`BAAI/bge-m3` (`FlagEmbedding` 미설치 직접 추출):** `AutoModel` 백본 출력 위에 `sparse_linear.pt`(`Linear(hidden, 1)`, ReLU 활성화, `cls`/`eos`/`pad`/`unk` 및 패딩 제외 토큰별 최대 가중치 어휘 내적)와 `colbert_linear.pt`(`Linear(hidden, hidden)`, `CLS` 제외 토큰 L2 정규화 후 MaxSim 평균)를 직접 결합하며, 최종 점수 결합(`0.4 * dense + 0.2 * sparse + 0.4 * colbert`)은 반드시 **FP32 HPS** 경계에서 수행한다.
+- **`Qwen/Qwen3-Embedding-4B` 추출 규약:** 토크나이저 `padding_side="left"` 및 `last_token_pool`을 사용한다. 질의에는 `Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:{query}` 프롬프트를 적용하고 문서에는 지시어를 붙이지 않으며, **FP32 HPS**에서 L2 정규화 및 코사인 유사도(`qwen_scores_fp32`)를 계산한 뒤 문서 벡터만 FP16(`qwen_doc_vecs_fp16`)으로 저장한다.
+- **후보 선택 규칙 (`K <= 16`):** 질의당 주석 문서가 `K`개를 초과하면 양성(positive) 문서를 최우선 보존한 뒤 남은 슬롯을 음성(negative) 문서로 결정론적 순서로 채운다. 주석 문서가 `K`개 미만이면 더미 패딩 없이 실제 주석 문서(`1 <= num_candidates < K`)만 유효 후보로 유지한다.
+
+---
+
 ## 검증 실측 기록 (Verification Records)
 
 ### Phase 0 CPU 전체 단위·차분 검증 실측 결과
 
 - **실측 환경:** Google Colab CPU (`Linux-6.6.159+-x86_64`, Python `3.13.18`, `torch 2.14.1+cpu`, `safetensors 0.8.0`, `pytest 9.2.0`, `cuda_available: False`)
 - **실행 명령 및 결과:** `pytest -v -m "not gpu and not external"` → **`37 passed in 13.12s`** (유료 GPU 비용 **USD 0**)
+
+### Phase 1-A Colab CPU MIRACL CJK 전처리 실측 결과
+
+- **회귀 테스트:** `pytest -v -m "not gpu and not external"` → **`45 passed in 9.70s`** (Google Colab CPU, Python `3.13.18`, `pytest 9.2.0`, 유료 GPU 비용 **USD 0**)
+- **전처리 산출물 (`/content/drive/MyDrive/analytics/dq/data/miracl_prep/prep_manifest.json`):**
+  - **Train:** 총 **5,657질의** (`ko 868`, `ja 3,477`, `zh 1,312`)
+  - **Dev:** 총 **1,466질의** (`ko 213`, `ja 860`, `zh 393`)
+  - **무결성 및 용량:** 전 언어·스플릿 `missing_doc_count = 0`, 정규화 JSONL 총 용량 **`55.411 MB`**

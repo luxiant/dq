@@ -1,4 +1,4 @@
-# DQ-embedder Phase 1 CJK(ko/ja/zh) 시범 파이프라인 설정 파일 (D-001 ~ D-008)
+# DQ-embedder Phase 1 CJK(ko/ja/zh) 시범 파이프라인 설정 파일 (D-001 ~ D-009)
 
 [model]
 student_name = "Alibaba-NLP/gte-multilingual-base"
@@ -81,3 +81,18 @@ should_keep_fp32_master_and_hps = true
 bge_m3_dense_weight = 0.4
 bge_m3_sparse_weight = 0.2
 bge_m3_colbert_weight = 0.4
+
+[teacher_extract]
+extract_split = "train"
+qwen_model_id = "Qwen/Qwen3-Embedding-4B"
+bge_model_id = "BAAI/bge-m3"
+qwen_query_instruction = "Given a web search query, retrieve relevant passages that answer the query"
+bge_mode_weights = [0.4, 0.2, 0.4]
+max_seq_length = 512
+bge_batch_size = 16
+qwen_batch_size = 8
+shard_size = 256
+dry_run_max_queries = 100
+attn_implementation = "sdpa"
+extract_manifest_filename = "extract_manifest.json"
+dry_run_report_filename = "phase1b_dryrun_report.json"

@@ -20,6 +20,7 @@ ALLOWED_DATASETS: frozenset[str] = frozenset({"miracl"})
 ALLOWED_MIRACL_SPLITS: frozenset[str] = frozenset({"train", "dev", "test-a", "test-b"})
 VALID_QUANT_SCHEMES: frozenset[str] = frozenset({"FP32", "Q4_K", "Q3_K", "Q2_K"})
 VALID_AMP_DTYPES: frozenset[str] = frozenset({"fp16", "bf16", "fp32"})
+VALID_ATTN_IMPLEMENTATIONS: frozenset[str] = frozenset({"sdpa", "eager", "flash_attention_2"})
 
 _PHASE0_TOP_SECTIONS: frozenset[str] = frozenset({
     "model",
@@ -33,6 +34,7 @@ _PHASE1_EXTRA_SECTIONS: frozenset[str] = frozenset({
     "storage",
     "miracl_prep",
     "runtime",
+    "teacher_extract",
 })
 _PHASE1_TOP_SECTIONS: frozenset[str] = _PHASE0_TOP_SECTIONS | _PHASE1_EXTRA_SECTIONS
 
@@ -141,6 +143,22 @@ def _require_str_tuple(
     return tuple(items)
 
 
+def _require_float_triple(
+    section: Mapping[str, object],
+    key: str,
+    section_label: str,
+) -> tuple[float, float, float]:
+    value = section[key]
+    if not isinstance(value, list) or len(value) != 3:
+        raise ValueError(f"{section_label}.{key} must be a list of exactly 3 floats, got {value!r}")
+    parsed: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ValueError(f"{section_label}.{key} contains non-float entry: {item!r}")
+        parsed.append(float(item))
+    return (parsed[0], parsed[1], parsed[2])
+
+
 @dataclass(frozen=True)
 class ModelConfig:
     student_name: str
@@ -242,6 +260,23 @@ class RuntimeConfig:
 
 
 @dataclass(frozen=True)
+class TeacherExtractConfig:
+    extract_split: str
+    qwen_model_id: str
+    bge_model_id: str
+    qwen_query_instruction: str
+    bge_mode_weights: tuple[float, float, float]
+    max_seq_length: int
+    bge_batch_size: int
+    qwen_batch_size: int
+    shard_size: int
+    dry_run_max_queries: int
+    attn_implementation: str
+    extract_manifest_filename: str
+    dry_run_report_filename: str
+
+
+@dataclass(frozen=True)
 class Phase0Config:
     model: ModelConfig
     quantization: QuantizationConfig
@@ -256,6 +291,7 @@ class Phase1Config(Phase0Config):
     storage: StorageConfig
     miracl_prep: MiraclPrepConfig
     runtime: RuntimeConfig
+    teacher_extract: TeacherExtractConfig
 
 
 def _parse_model_section(raw_section: Mapping[str, object]) -> ModelConfig:
@@ -469,6 +505,15 @@ def _parse_paths_section(raw_section: Mapping[str, object]) -> PathsConfig:
     )
 
 
+def _validate_json_basename(filename: str, field_label: str) -> None:
+    if "/" in filename or "\\" in filename:
+        raise ValueError(
+            f"{field_label} must be a basename without path separators, got {filename!r}"
+        )
+    if not filename.endswith(".json"):
+        raise ValueError(f"{field_label} must end with '.json', got {filename!r}")
+
+
 def _parse_storage_section(raw_section: Mapping[str, object]) -> StorageConfig:
     expected = frozenset({"drive_root", "logs_dir", "manifest_filename"})
     _require_exact_keys(raw_section, expected, "[storage]")
@@ -477,14 +522,7 @@ def _parse_storage_section(raw_section: Mapping[str, object]) -> StorageConfig:
         logs_dir=_require_str(raw_section, "logs_dir", "[storage]"),
         manifest_filename=_require_str(raw_section, "manifest_filename", "[storage]"),
     )
-    if "/" in config.manifest_filename or "\\" in config.manifest_filename:
-        raise ValueError(
-            f"[storage].manifest_filename must be a basename without path separators, got {config.manifest_filename!r}"
-        )
-    if not config.manifest_filename.endswith(".json"):
-        raise ValueError(
-            f"[storage].manifest_filename must end with '.json', got {config.manifest_filename!r}"
-        )
+    _validate_json_basename(config.manifest_filename, "[storage].manifest_filename")
     return config
 
 
@@ -581,6 +619,84 @@ def _parse_runtime_section(raw_section: Mapping[str, object]) -> RuntimeConfig:
     return config
 
 
+def _parse_teacher_extract_section(raw_section: Mapping[str, object]) -> TeacherExtractConfig:
+    expected = frozenset({
+        "extract_split",
+        "qwen_model_id",
+        "bge_model_id",
+        "qwen_query_instruction",
+        "bge_mode_weights",
+        "max_seq_length",
+        "bge_batch_size",
+        "qwen_batch_size",
+        "shard_size",
+        "dry_run_max_queries",
+        "attn_implementation",
+        "extract_manifest_filename",
+        "dry_run_report_filename",
+    })
+    _require_exact_keys(raw_section, expected, "[teacher_extract]")
+    config = TeacherExtractConfig(
+        extract_split=_require_str(raw_section, "extract_split", "[teacher_extract]"),
+        qwen_model_id=_require_str(raw_section, "qwen_model_id", "[teacher_extract]"),
+        bge_model_id=_require_str(raw_section, "bge_model_id", "[teacher_extract]"),
+        qwen_query_instruction=_require_str(
+            raw_section, "qwen_query_instruction", "[teacher_extract]"
+        ),
+        bge_mode_weights=_require_float_triple(
+            raw_section, "bge_mode_weights", "[teacher_extract]"
+        ),
+        max_seq_length=_require_int(raw_section, "max_seq_length", "[teacher_extract]"),
+        bge_batch_size=_require_int(raw_section, "bge_batch_size", "[teacher_extract]"),
+        qwen_batch_size=_require_int(raw_section, "qwen_batch_size", "[teacher_extract]"),
+        shard_size=_require_int(raw_section, "shard_size", "[teacher_extract]"),
+        dry_run_max_queries=_require_int(
+            raw_section, "dry_run_max_queries", "[teacher_extract]"
+        ),
+        attn_implementation=_require_str(
+            raw_section, "attn_implementation", "[teacher_extract]"
+        ),
+        extract_manifest_filename=_require_str(
+            raw_section, "extract_manifest_filename", "[teacher_extract]"
+        ),
+        dry_run_report_filename=_require_str(
+            raw_section, "dry_run_report_filename", "[teacher_extract]"
+        ),
+    )
+    if config.extract_split != "train":
+        raise ValueError(
+            f"[teacher_extract].extract_split must be 'train' per D-009 (dev is evaluation-only), "
+            f"got {config.extract_split!r}"
+        )
+    if any(weight < 0.0 for weight in config.bge_mode_weights):
+        raise ValueError("[teacher_extract].bge_mode_weights must all be non-negative")
+    mode_weight_sum = sum(config.bge_mode_weights)
+    if abs(mode_weight_sum - 1.0) > 1.0e-6:
+        raise ValueError(
+            f"[teacher_extract].bge_mode_weights must sum to 1.0 per D-009, got {mode_weight_sum:.6f}"
+        )
+    if config.max_seq_length <= 0:
+        raise ValueError("[teacher_extract].max_seq_length must be positive")
+    if config.bge_batch_size <= 0 or config.qwen_batch_size <= 0:
+        raise ValueError("bge_batch_size and qwen_batch_size must be strictly positive")
+    if config.shard_size <= 0:
+        raise ValueError("[teacher_extract].shard_size must be strictly positive")
+    if config.dry_run_max_queries <= 0:
+        raise ValueError("[teacher_extract].dry_run_max_queries must be strictly positive")
+    if config.attn_implementation not in VALID_ATTN_IMPLEMENTATIONS:
+        raise ValueError(
+            f"[teacher_extract].attn_implementation must be one of "
+            f"{sorted(VALID_ATTN_IMPLEMENTATIONS)}, got {config.attn_implementation!r}"
+        )
+    _validate_json_basename(
+        config.extract_manifest_filename, "[teacher_extract].extract_manifest_filename"
+    )
+    _validate_json_basename(
+        config.dry_run_report_filename, "[teacher_extract].dry_run_report_filename"
+    )
+    return config
+
+
 def _parse_base_sections(raw_config: Mapping[str, object]) -> Phase0Config:
     model = _parse_model_section(_require_mapping(raw_config["model"], "[model]"))
     quantization = _parse_quantization_section(
@@ -625,7 +741,7 @@ def parse_phase0_config(raw_config: Mapping[str, object]) -> Phase0Config:
 
 
 def parse_phase1_config(raw_config: Mapping[str, object]) -> Phase1Config:
-    """Phase 0 기본 섹션과 Phase 1 확장 섹션(`[storage]`, `[miracl_prep]`, `[runtime]`)을 모두 엄격 검증한다."""
+    """Phase 0 기본 섹션과 Phase 1 확장 섹션(`[storage]`, `[miracl_prep]`, `[runtime]`, `[teacher_extract]`)을 모두 엄격 검증한다."""
     _require_exact_keys(raw_config, _PHASE1_TOP_SECTIONS, "root")
     base = _parse_base_sections(raw_config)
     storage = _parse_storage_section(_require_mapping(raw_config["storage"], "[storage]"))
@@ -633,6 +749,38 @@ def parse_phase1_config(raw_config: Mapping[str, object]) -> Phase1Config:
         _require_mapping(raw_config["miracl_prep"], "[miracl_prep]")
     )
     runtime = _parse_runtime_section(_require_mapping(raw_config["runtime"], "[runtime]"))
+    teacher_extract = _parse_teacher_extract_section(
+        _require_mapping(raw_config["teacher_extract"], "[teacher_extract]")
+    )
+
+    if teacher_extract.qwen_model_id != base.model.teacher_dense_name:
+        raise ValueError(
+            f"[teacher_extract].qwen_model_id ({teacher_extract.qwen_model_id!r}) must match "
+            f"[model].teacher_dense_name ({base.model.teacher_dense_name!r})"
+        )
+    if teacher_extract.bge_model_id != base.model.teacher_hybrid_name:
+        raise ValueError(
+            f"[teacher_extract].bge_model_id ({teacher_extract.bge_model_id!r}) must match "
+            f"[model].teacher_hybrid_name ({base.model.teacher_hybrid_name!r})"
+        )
+    if teacher_extract.extract_split not in miracl_prep.splits:
+        raise ValueError(
+            f"[teacher_extract].extract_split ({teacher_extract.extract_split!r}) must be included "
+            f"in [miracl_prep].splits ({list(miracl_prep.splits)})"
+        )
+    runtime_bge_weights = (
+        runtime.bge_m3_dense_weight,
+        runtime.bge_m3_sparse_weight,
+        runtime.bge_m3_colbert_weight,
+    )
+    if any(
+        abs(w_extract - w_runtime) > 1.0e-6
+        for w_extract, w_runtime in zip(teacher_extract.bge_mode_weights, runtime_bge_weights)
+    ):
+        raise ValueError(
+            f"[teacher_extract].bge_mode_weights ({list(teacher_extract.bge_mode_weights)}) must match "
+            f"[runtime] BGE-M3 weights ({list(runtime_bge_weights)})"
+        )
 
     return Phase1Config(
         model=base.model,
@@ -644,6 +792,7 @@ def parse_phase1_config(raw_config: Mapping[str, object]) -> Phase1Config:
         storage=storage,
         miracl_prep=miracl_prep,
         runtime=runtime,
+        teacher_extract=teacher_extract,
     )
 
 
