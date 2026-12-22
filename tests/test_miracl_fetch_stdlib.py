@@ -138,8 +138,8 @@ class MiraclFetchStdlibTests(unittest.TestCase):
         remote_tree[(queries_repo, "miracl-v1.0-ko/qrels/qrels.miracl-v1.0-ko-dev.tsv")] = (
             dev_qrels
         )
-        remote_tree[(corpus_repo, "miracl-v1.0-ko/docs-0.jsonl.gz")] = shard_0_gz
-        remote_tree[(corpus_repo, "miracl-v1.0-ko/docs-1.jsonl.gz")] = shard_1_gz
+        remote_tree[(corpus_repo, "miracl-corpus-v1.0-ko/docs-0.jsonl.gz")] = shard_0_gz
+        remote_tree[(corpus_repo, "miracl-corpus-v1.0-ko/docs-1.jsonl.gz")] = shard_1_gz
 
         repo_listings = {
             queries_repo: [
@@ -154,9 +154,11 @@ class MiraclFetchStdlibTests(unittest.TestCase):
             ],
             corpus_repo: [
                 "README.md",
-                "miracl-v1.0-ja/docs-0.jsonl.gz",
-                "miracl-v1.0-ko/docs-1.jsonl.gz",
-                "miracl-v1.0-ko/docs-0.jsonl.gz",
+                "miracl-corpus.py",
+                "miracl-v1.0-ko/docs-99.jsonl.gz",
+                "miracl-corpus-v1.0-ja/docs-0.jsonl.gz",
+                "miracl-corpus-v1.0-ko/docs-1.jsonl.gz",
+                "miracl-corpus-v1.0-ko/docs-0.jsonl.gz",
             ],
         }
         return repo_listings, remote_tree
@@ -219,20 +221,32 @@ class MiraclFetchStdlibTests(unittest.TestCase):
             discover_miracl_split_files(only_topics, lang="ko", split="train")
 
         sample_corpus_files = [
-            "miracl-v1.0-ko/docs-10.jsonl.gz",
-            "miracl-v1.0-ko/docs-1.jsonl.gz",
             "miracl-v1.0-ko/docs-0.jsonl.gz",
-            "miracl-v1.0-ja/docs-0.jsonl.gz",
+            "miracl-corpus-v1.0-ko/docs-10.jsonl.gz",
+            "miracl-corpus-v1.0-ko/docs-1.jsonl.gz",
+            "miracl-corpus-v1.0-ko/docs-0.jsonl.gz",
+            "miracl-corpus-v1.0-ja/docs-0.jsonl.gz",
         ]
         ordered_shards = discover_miracl_corpus_files(sample_corpus_files, lang="ko")
         self.assertEqual(
             ordered_shards,
             (
-                "miracl-v1.0-ko/docs-0.jsonl.gz",
-                "miracl-v1.0-ko/docs-1.jsonl.gz",
-                "miracl-v1.0-ko/docs-10.jsonl.gz",
+                "miracl-corpus-v1.0-ko/docs-0.jsonl.gz",
+                "miracl-corpus-v1.0-ko/docs-1.jsonl.gz",
+                "miracl-corpus-v1.0-ko/docs-10.jsonl.gz",
             ),
         )
+        # 잘못된 접두사(miracl-v1.0-{lang}/docs-*.jsonl.gz)만 존재할 때는 매칭되지 않고 즉시 FileNotFoundError가 발생해야 한다.
+        wrong_prefix_corpus_files = [
+            "miracl-v1.0-ko/docs-0.jsonl.gz",
+            "miracl-v1.0-ko/docs-1.jsonl.gz",
+        ]
+        with self.assertRaisesRegex(
+            FileNotFoundError,
+            r"miracl-corpus-v1\.0-ko/docs-\*\.jsonl\.gz",
+        ):
+            discover_miracl_corpus_files(wrong_prefix_corpus_files, lang="ko")
+
         with self.assertRaises(FileNotFoundError):
             discover_miracl_corpus_files(sample_corpus_files, lang="zh")
 
@@ -274,7 +288,10 @@ class MiraclFetchStdlibTests(unittest.TestCase):
             # docs-0 처리 및 삭제가 끝난 뒤 docs-1이 내려받아지므로 동시 상주 코퍼스 파일은 항상 1개여야 한다.
             self.assertEqual(
                 downloaded_corpus_sequence,
-                ["miracl-v1.0-ko/docs-0.jsonl.gz", "miracl-v1.0-ko/docs-1.jsonl.gz"],
+                [
+                    "miracl-corpus-v1.0-ko/docs-0.jsonl.gz",
+                    "miracl-corpus-v1.0-ko/docs-1.jsonl.gz",
+                ],
             )
             self.assertEqual(concurrent_raw_corpus_counts, [1, 1])
             self.assertEqual(list(local_tmp.rglob("docs-*.jsonl.gz")), [])
@@ -439,7 +456,7 @@ class MiraclFetchStdlibTests(unittest.TestCase):
                 download_file_with_retry(
                     always_failing_downloader,
                     repo_id="miracl/miracl-corpus",
-                    remote_filename="miracl-v1.0-ko/docs-0.jsonl.gz",
+                    remote_filename="miracl-corpus-v1.0-ko/docs-0.jsonl.gz",
                     target_dir=temp_dir / "staging_fail",
                     max_retries=3,
                     initial_backoff_sec=0.5,

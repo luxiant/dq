@@ -203,17 +203,17 @@ def discover_miracl_corpus_files(
     *,
     lang: str,
 ) -> tuple[str, ...]:
-    """`miracl-v1.0-{lang}/docs-*.jsonl.gz` 분할 코퍼스 파일 목록을 탐색해 숫자 순으로 정렬한다."""
+    """`miracl-corpus-v1.0-{lang}/docs-*.jsonl.gz` 분할 코퍼스 파일 목록을 탐색해 숫자 순으로 정렬한다."""
     if not lang.strip():
         raise ValueError("lang must be a non-empty string")
 
-    lang_prefix = f"miracl-v1.0-{lang}/"
+    corpus_lang_prefix = f"miracl-corpus-v1.0-{lang}/"
     matched_shards: list[str] = []
 
     for remote_path in repo_files:
-        if not remote_path.startswith(lang_prefix):
+        if not remote_path.startswith(corpus_lang_prefix):
             continue
-        relative_subpath = remote_path[len(lang_prefix) :]
+        relative_subpath = remote_path[len(corpus_lang_prefix) :]
         if "/" in relative_subpath:
             continue
         if _CORPUS_SHARD_FILENAME_RE.match(relative_subpath) is not None:
@@ -221,7 +221,7 @@ def discover_miracl_corpus_files(
 
     if not matched_shards:
         raise FileNotFoundError(
-            f"No MIRACL corpus shards matched '{lang_prefix}docs-*.jsonl.gz'"
+            f"No MIRACL corpus shards matched '{corpus_lang_prefix}docs-*.jsonl.gz'"
         )
 
     return tuple(sorted(matched_shards, key=_corpus_shard_sort_key))
