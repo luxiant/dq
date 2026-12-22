@@ -1,4 +1,4 @@
-"""표준 라이브러리 전용 TOML 설정 및 도메인 제약 검증 테스트."""
+"""표준 라이브러리 전용 TOML 설정 및 D-001~D-010 도메인 제약 검증 테스트."""
 
 from __future__ import annotations
 
@@ -26,18 +26,23 @@ DEFAULT_CONFIG_PATH: Path = REPO_ROOT / "configs" / "phase0_default.toml"
 PHASE1_CJK_CONFIG_PATH: Path = REPO_ROOT / "configs" / "phase1_cjk.toml"
 
 
-class Phase0ConfigStdlibTests(unittest.TestCase):
+class Phase0AndPhase1ConfigStdlibTests(unittest.TestCase):
     def _load_raw_default_dict(self) -> dict[str, object]:
         with DEFAULT_CONFIG_PATH.open("rb") as stream:
             return tomllib.load(stream)
 
-    def test_load_default_phase0_config(self) -> None:
+    def _load_raw_phase1_dict(self) -> dict[str, object]:
+        with PHASE1_CJK_CONFIG_PATH.open("rb") as stream:
+            return tomllib.load(stream)
+
+    def test_load_default_phase0_config_d010_recipe(self) -> None:
         config = load_phase0_config(DEFAULT_CONFIG_PATH)
         self.assertEqual(config.model.student_name, "Alibaba-NLP/gte-multilingual-base")
         self.assertEqual(config.model.num_layers, 12)
         self.assertEqual(config.model.hidden_dim, 768)
         self.assertEqual(config.model.ffn_dim, 3072)
         self.assertEqual(config.model.pooling_mode, "cls")
+        self.assertEqual(config.model.tokenizer_padding_side, "right")
 
         self.assertEqual(config.quantization.subblock_size, 32)
         self.assertEqual(config.quantization.superblock_size, 256)
@@ -45,16 +50,100 @@ class Phase0ConfigStdlibTests(unittest.TestCase):
         self.assertEqual(config.quantization.attention_scheme, "Q4_K")
         self.assertEqual(config.quantization.late_ffn_scheme, "Q3_K")
         self.assertEqual(config.quantization.norm_scheme, "FP32")
+        self.assertEqual(config.quantization.mse_init_grid_points, 61)
+        self.assertAlmostEqual(config.quantization.mse_init_min_ratio, 0.45)
+        self.assertAlmostEqual(config.quantization.mse_init_max_ratio, 1.15)
+        self.assertAlmostEqual(config.quantization.scale_max_rel_step, 0.10)
+        self.assertAlmostEqual(config.quantization.min_quant_scale, 1.0e-7)
 
         self.assertAlmostEqual(config.loss.tau_kd, 0.05)
+        self.assertAlmostEqual(config.loss.tau_nce, 0.05)
         self.assertAlmostEqual(config.loss.false_negative_margin, 0.1)
-        self.assertAlmostEqual(config.loss.weight_sd_kl, 1.0)
-        self.assertAlmostEqual(config.loss.weight_masked_infonce, 1.0)
-        self.assertAlmostEqual(config.loss.weight_gor, 0.1)
+        self.assertAlmostEqual(config.loss.weight_sd_kl, 0.6)
+        self.assertAlmostEqual(config.loss.weight_mp_nce, 0.4)
+        self.assertAlmostEqual(config.loss.weight_quarto, 1.0)
+        self.assertAlmostEqual(config.loss.lambda_ad, 0.1)
+        self.assertAlmostEqual(config.loss.quarto_ref_length, 64.0)
+        self.assertAlmostEqual(config.loss.quarto_min_weight, 0.25)
+        self.assertAlmostEqual(config.loss.quarto_max_weight, 4.0)
+        self.assertEqual(config.loss.self_teacher_layer_index, 9)
 
         self.assertEqual(config.data.dataset_name, "miracl")
         self.assertAlmostEqual(config.data.multinomial_alpha, 0.5)
+        self.assertEqual(config.data.batch_size, 32)
         self.assertEqual(config.data.top_k_candidates, 16)
+
+        self.assertEqual(config.training.epochs, 3)
+        self.assertEqual(config.training.micro_batch_size, 4)
+        self.assertEqual(config.training.effective_batch_size, 32)
+        self.assertAlmostEqual(config.training.lr_linear, 1.5e-5)
+        self.assertAlmostEqual(config.training.lr_embedding, 1.0e-5)
+        self.assertAlmostEqual(config.training.lr_quant_scale, 1.5e-5)
+        self.assertAlmostEqual(config.training.lr_norm_bias, 1.5e-5)
+        self.assertAlmostEqual(config.training.wd_linear, 0.01)
+        self.assertEqual(config.training.wd_embedding, 0.0)
+        self.assertEqual(config.training.wd_quant_scale, 0.0)
+        self.assertEqual(config.training.wd_norm_bias, 0.0)
+        self.assertAlmostEqual(config.training.grad_scaler_init_scale, 8192.0)
+        self.assertEqual(config.training.grad_scaler_growth_interval, 2000)
+        self.assertTrue(config.training.use_gradient_checkpointing)
+        self.assertFalse(config.training.gradient_checkpointing_use_reentrant)
+
+    def test_allow_zero_lambda_ad_vram_fallback(self) -> None:
+        raw_config = self._load_raw_default_dict()
+        loss_section = copy.deepcopy(raw_config["loss"])
+        assert isinstance(loss_section, dict)
+        loss_section["lambda_ad"] = 0.0
+        raw_config["loss"] = loss_section
+        parsed = parse_phase0_config(raw_config)
+        self.assertEqual(parsed.loss.lambda_ad, 0.0)
+
+    def test_reject_nonzero_wd_on_protected_groups(self) -> None:
+        for protected_key in ("wd_embedding", "wd_quant_scale", "wd_norm_bias"):
+            raw_config = self._load_raw_default_dict()
+            train_section = copy.deepcopy(raw_config["training"])
+            assert isinstance(train_section, dict)
+            train_section[protected_key] = 0.01
+            raw_config["training"] = train_section
+            with self.assertRaisesRegex(ValueError, protected_key):
+                parse_phase0_config(raw_config)
+
+    def test_reject_invalid_d010_safeguards(self) -> None:
+        # Left padding must be rejected for CLS position-0 student pooling
+        raw_pad = self._load_raw_default_dict()
+        model_sec = copy.deepcopy(raw_pad["model"])
+        assert isinstance(model_sec, dict)
+        model_sec["tokenizer_padding_side"] = "left"
+        raw_pad["model"] = model_sec
+        with self.assertRaisesRegex(ValueError, "tokenizer_padding_side"):
+            parse_phase0_config(raw_pad)
+
+        # Out-of-range self_teacher_layer_index (>= num_layers = 12)
+        raw_layer = self._load_raw_default_dict()
+        loss_sec = copy.deepcopy(raw_layer["loss"])
+        assert isinstance(loss_sec, dict)
+        loss_sec["self_teacher_layer_index"] = 12
+        raw_layer["loss"] = loss_sec
+        with self.assertRaisesRegex(ValueError, "self_teacher_layer_index"):
+            parse_phase0_config(raw_layer)
+
+        # Reentrant gradient checkpointing must be rejected
+        raw_reentrant = self._load_raw_default_dict()
+        train_sec = copy.deepcopy(raw_reentrant["training"])
+        assert isinstance(train_sec, dict)
+        train_sec["gradient_checkpointing_use_reentrant"] = True
+        raw_reentrant["training"] = train_sec
+        with self.assertRaisesRegex(ValueError, "gradient_checkpointing_use_reentrant"):
+            parse_phase0_config(raw_reentrant)
+
+        # Indivisible GradCache micro_batch_size
+        raw_chunk = self._load_raw_default_dict()
+        train_sec2 = copy.deepcopy(raw_chunk["training"])
+        assert isinstance(train_sec2, dict)
+        train_sec2["micro_batch_size"] = 6
+        raw_chunk["training"] = train_sec2
+        with self.assertRaisesRegex(ValueError, "divisible"):
+            parse_phase0_config(raw_chunk)
 
     def test_reject_missing_required_key(self) -> None:
         raw_config = self._load_raw_default_dict()
@@ -121,10 +210,6 @@ class Phase0ConfigStdlibTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "norm_scheme"):
             parse_phase0_config(raw_config)
 
-    def _load_raw_phase1_dict(self) -> dict[str, object]:
-        with PHASE1_CJK_CONFIG_PATH.open("rb") as stream:
-            return tomllib.load(stream)
-
     def test_load_phase1_cjk_config_and_unified_dispatcher(self) -> None:
         phase1_cfg = load_phase1_config(PHASE1_CJK_CONFIG_PATH)
         self.assertIsInstance(phase1_cfg, Phase1Config)
@@ -152,6 +237,20 @@ class Phase0ConfigStdlibTests(unittest.TestCase):
         self.assertEqual(phase1_cfg.teacher_extract.shard_size, 256)
         self.assertEqual(phase1_cfg.teacher_extract.dry_run_max_queries, 100)
         self.assertEqual(phase1_cfg.teacher_extract.attn_implementation, "sdpa")
+
+        self.assertEqual(phase1_cfg.training.dryrun_steps, 10)
+        self.assertEqual(phase1_cfg.training.save_every_steps, 100)
+        self.assertEqual(phase1_cfg.training.merge_last_k_epochs, 2)
+        self.assertEqual(phase1_cfg.training.eval_batch_size, 32)
+        self.assertEqual(phase1_cfg.training.dryrun_eval_queries, 100)
+        self.assertEqual(phase1_cfg.training.bootstrap_resamples, 1000)
+        self.assertEqual(phase1_cfg.training.student_max_seq_length, 512)
+        self.assertEqual(phase1_cfg.runtime.student_attn_implementation, "sdpa")
+        self.assertEqual(
+            phase1_cfg.runtime.phase1c_dryrun_report_filename,
+            "phase1c_dryrun_report.json",
+        )
+        self.assertEqual(phase1_cfg.runtime.full_corpus_top_k, 100)
 
         auto_p0 = load_config(DEFAULT_CONFIG_PATH)
         auto_p1 = load_config(PHASE1_CJK_CONFIG_PATH)

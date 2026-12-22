@@ -1,8 +1,8 @@
-"""혼합 K-Quant (`Q4_K`/`Q3_K` LSQ, `Q2_K` SEQ, `FP32`) 가짜 양자화 및 QAT 레이어 (`D-003`).
+"""혼합 K-Quant (`Q4_K`/`Q3_K` LSQ, `Q2_K` SEQ, `FP32`) 가짜 양자화, MSE 초기화 및 QAT 레이어 (`D-003`, `D-010`).
 
-순전파는 32원소 서브블록 그룹 스케일과 256원소 슈퍼블록 정렬 격자 위에서 가짜 양자화를
-수행하고, 역전파는 클리핑 구간 내부에서만 기울기를 통과시키는 표준 LSQ/SEQ STE를 통해
-FP32 마스터 가중치와 학습 가능한 그룹 스케일 양쪽에 유효 기울기를 전달한다.
+순전파는 32원소 서브블록 그룹 스케일(`G=32`)과 256원소 슈퍼블록 정렬 격자 위에서 가짜 양자화를
+수행하며, 초기 스케일은 고전 LSQ Absmean 대신 `[0.45, 1.15] × s_minmax` 61점 격자 탐색 기반
+MSE-Optimal 스케일로 결정하고 스텝마다 `±10%` 상대 변화율 클램핑 및 `>= 1e-7` 하한을 강제한다.
 """
 
 from __future__ import annotations
@@ -20,6 +20,11 @@ from dq_embedder.config import (
 )
 
 VALID_LAYER_ROLES: frozenset[str] = frozenset({"embedding", "attention", "ffn", "norm"})
+QUANT_SCALE_MIN: float = 1.0e-7
+MSE_GRID_POINTS_DEFAULT: int = 61
+MSE_MIN_RATIO_DEFAULT: float = 0.45
+MSE_MAX_RATIO_DEFAULT: float = 1.15
+MAX_REL_SCALE_STEP_DEFAULT: float = 0.10
 
 
 def select_layer_quant_scheme(
@@ -210,6 +215,136 @@ def fake_quantize_seq(
     return _SeqSteFunction.apply(weights_fp32, alpha_fp32)
 
 
+def compute_mse_optimal_block_scales(
+    weights: torch.Tensor,
+    scheme: str,
+    *,
+    subblock_size: int = SUBBLOCK_SIZE_DEFAULT,
+    superblock_size: int = SUPERBLOCK_SIZE_DEFAULT,
+    num_grid_points: int = MSE_GRID_POINTS_DEFAULT,
+    min_ratio: float = MSE_MIN_RATIO_DEFAULT,
+    max_ratio: float = MSE_MAX_RATIO_DEFAULT,
+    min_scale: float = QUANT_SCALE_MIN,
+    require_superblock_alignment: bool = True,
+    max_blocks_per_chunk: int = 4096,
+) -> torch.Tensor:
+    """`Quant.lean`의 `selectMseOptimalScale`과 1:1 일치하는 `G=32` 블록별 61점 MSE-Optimal 스케일 탐색.
+
+    250k급 다국어 어휘 임베딩 테이블에서도 RAM OOM이 발생하지 않도록 고정 상한 블록 청크 단위로
+    벡터화 탐색을 수행한다 (`D-010`).
+    """
+    if scheme not in VALID_QUANT_SCHEMES or scheme == "FP32":
+        raise ValueError(
+            f"compute_mse_optimal_block_scales requires a low-bit scheme ('Q4_K', 'Q3_K', 'Q2_K'), "
+            f"got {scheme!r}"
+        )
+    if weights.ndim < 1:
+        raise ValueError("weights tensor must have at least 1 dimension")
+    if isinstance(num_grid_points, bool) or num_grid_points < 2:
+        raise ValueError(f"num_grid_points must be >= 2, got {num_grid_points!r}")
+    if min_ratio <= 0.0 or max_ratio <= min_ratio:
+        raise ValueError("Expected 0.0 < min_ratio < max_ratio for MSE grid search")
+    if min_scale <= 0.0:
+        raise ValueError(f"min_scale must be strictly positive, got {min_scale}")
+    if isinstance(max_blocks_per_chunk, bool) or max_blocks_per_chunk <= 0:
+        raise ValueError(f"max_blocks_per_chunk must be positive, got {max_blocks_per_chunk!r}")
+
+    last_dim = weights.shape[-1]
+    if require_superblock_alignment:
+        validate_superblock_dim(
+            last_dim,
+            "weights.shape[-1]",
+            superblock_size=superblock_size,
+            subblock_size=subblock_size,
+        )
+    elif isinstance(subblock_size, bool) or subblock_size <= 0 or (last_dim % subblock_size != 0):
+        raise ValueError(
+            f"weights.shape[-1] ({last_dim}) must be divisible by subblock_size ({subblock_size})"
+        )
+
+    with torch.no_grad():
+        weights_fp32 = weights.detach().to(dtype=torch.float32)
+        if not bool(torch.isfinite(weights_fp32).all()):
+            raise FloatingPointError("Non-finite weights encountered during MSE scale initialization")
+
+        num_groups = last_dim // subblock_size
+        flat_blocks = weights_fp32.reshape(-1, subblock_size)
+        total_blocks = flat_blocks.shape[0]
+
+        grid_indices = torch.arange(
+            num_grid_points, dtype=torch.float32, device=weights_fp32.device
+        )
+        ratios = float(min_ratio) + (
+            (float(max_ratio) - float(min_ratio)) * grid_indices
+        ) / float(num_grid_points - 1)
+
+        if scheme == "Q4_K":
+            denom = 7.0
+        elif scheme == "Q3_K":
+            denom = 3.0
+        else:
+            denom = 1.0
+
+        selected_chunks: list[torch.Tensor] = []
+        for start in range(0, total_blocks, max_blocks_per_chunk):
+            chunk = flat_blocks[start : start + max_blocks_per_chunk]
+            max_abs = chunk.abs().amax(dim=-1)
+            s_minmax = torch.clamp(max_abs / denom, min=float(min_scale))
+            candidate_scales = torch.clamp(
+                s_minmax.unsqueeze(-1) * ratios.unsqueeze(0),
+                min=float(min_scale),
+            )
+            scales_3d = candidate_scales.unsqueeze(-1)
+            chunk_3d = chunk.unsqueeze(1)
+
+            if scheme in {"Q4_K", "Q3_K"}:
+                q_min, q_max = get_lsq_bounds(scheme)
+                codes = torch.clamp(torch.round(chunk_3d / scales_3d), float(q_min), float(q_max))
+                quantized = codes * scales_3d
+            else:
+                clipped = torch.minimum(torch.maximum(chunk_3d, -scales_3d), scales_3d)
+                norm01 = (clipped / scales_3d + 1.0) * 0.5
+                indices = torch.clamp(torch.round(3.0 * norm01), 0.0, 3.0)
+                levels = (2.0 * indices) / 3.0 - 1.0
+                quantized = scales_3d * levels
+
+            mse = (quantized - chunk_3d).pow(2).mean(dim=-1)
+            best_indices = torch.argmin(mse, dim=-1, keepdim=True)
+            best_scales = candidate_scales.gather(dim=-1, index=best_indices).squeeze(-1)
+            selected_chunks.append(best_scales)
+
+        merged_scales = torch.cat(selected_chunks, dim=0)
+        return merged_scales.reshape(*weights.shape[:-1], num_groups)
+
+
+def clamp_quant_scale_updates(
+    previous_scales: torch.Tensor,
+    updated_scales: torch.Tensor,
+    *,
+    max_rel_delta: float = MAX_REL_SCALE_STEP_DEFAULT,
+    min_scale: float = QUANT_SCALE_MIN,
+) -> torch.Tensor:
+    """`Quant.lean`의 `clampRelativeScaleUpdate`와 동일하게 스텝당 `±10%` 상대 클램핑 및 `>= 1e-7`을 강제한다."""
+    if previous_scales.shape != updated_scales.shape:
+        raise ValueError(
+            f"Scale shapes must match: {tuple(previous_scales.shape)} vs {tuple(updated_scales.shape)}"
+        )
+    if max_rel_delta <= 0.0 or max_rel_delta >= 1.0:
+        raise ValueError(f"max_rel_delta must be in (0.0, 1.0), got {max_rel_delta}")
+    if min_scale <= 0.0:
+        raise ValueError(f"min_scale must be strictly positive, got {min_scale}")
+
+    prev_fp32 = previous_scales.to(dtype=torch.float32)
+    updated_fp32 = updated_scales.to(dtype=torch.float32)
+    if not bool(torch.isfinite(prev_fp32).all()) or not bool(torch.isfinite(updated_fp32).all()):
+        raise FloatingPointError("Non-finite values detected in quantization scale update clamping")
+
+    safe_prev = torch.clamp(prev_fp32, min=float(min_scale))
+    lower = torch.clamp((1.0 - float(max_rel_delta)) * safe_prev, min=float(min_scale))
+    upper = torch.maximum(lower, (1.0 + float(max_rel_delta)) * safe_prev)
+    return torch.minimum(torch.maximum(updated_fp32, lower), upper)
+
+
 def fake_quantize_kquant_groups(
     weights: torch.Tensor,
     group_scales: torch.Tensor,
@@ -242,8 +377,8 @@ def fake_quantize_kquant_groups(
         )
 
     grouped_weights = weights.to(dtype=torch.float32).reshape(*weights.shape[:-1], num_groups, subblock_size)
-    # 스케일 파라미터가 최적화 도중 0 이하로 내려가 나눗셈이 붕괴하는 것을 막는다.
-    positive_scales = torch.clamp(group_scales.to(dtype=torch.float32), min=1.0e-8).unsqueeze(-1)
+    # 스케일 파라미터가 최적화 도중 1e-7 미만으로 내려가 나눗셈이 붕괴하는 것을 막는다 (D-010).
+    positive_scales = torch.clamp(group_scales.to(dtype=torch.float32), min=QUANT_SCALE_MIN).unsqueeze(-1)
 
     if scheme in {"Q4_K", "Q3_K"}:
         quantized_groups = fake_quantize_lsq(grouped_weights, positive_scales, scheme)
@@ -256,7 +391,7 @@ def fake_quantize_kquant_groups(
 
 
 class QuantizedLinear(nn.Module):
-    """FP32 마스터 가중치와 32원소 그룹 스케일을 보유한 혼합 K-Quant QAT 선형 레이어."""
+    """FP32 마스터 가중치와 `G=32` MSE-Optimal 그룹 스케일을 보유한 혼합 K-Quant QAT 선형 레이어."""
 
     def __init__(
         self,
@@ -265,7 +400,10 @@ class QuantizedLinear(nn.Module):
         scheme: str = "Q4_K",
         *,
         has_bias: bool = True,
-        initial_scale: float = 0.05,
+        initial_scale: float | None = None,
+        mse_grid_points: int = MSE_GRID_POINTS_DEFAULT,
+        mse_min_ratio: float = MSE_MIN_RATIO_DEFAULT,
+        mse_max_ratio: float = MSE_MAX_RATIO_DEFAULT,
     ) -> None:
         super().__init__()
         validate_superblock_dim(in_features, "in_features")
@@ -273,7 +411,7 @@ class QuantizedLinear(nn.Module):
             raise ValueError(f"out_features must be a positive integer, got {out_features!r}")
         if scheme not in VALID_QUANT_SCHEMES:
             raise ValueError(f"Unsupported quantization scheme: {scheme!r}")
-        if initial_scale <= 0.0:
+        if initial_scale is not None and initial_scale <= 0.0:
             raise ValueError(f"initial_scale must be positive, got {initial_scale}")
 
         self.in_features: int = in_features
@@ -295,11 +433,43 @@ class QuantizedLinear(nn.Module):
 
         if scheme != "FP32":
             num_groups = in_features // SUBBLOCK_SIZE_DEFAULT
-            self.group_scales: nn.Parameter | None = nn.Parameter(
-                torch.full((out_features, num_groups), float(initial_scale), dtype=torch.float32)
-            )
+            if initial_scale is None:
+                init_scales = compute_mse_optimal_block_scales(
+                    self.weight.detach(),
+                    scheme,
+                    num_grid_points=mse_grid_points,
+                    min_ratio=mse_min_ratio,
+                    max_ratio=mse_max_ratio,
+                )
+            else:
+                init_scales = torch.full(
+                    (out_features, num_groups),
+                    max(float(initial_scale), QUANT_SCALE_MIN),
+                    dtype=torch.float32,
+                )
+            self.group_scales: nn.Parameter | None = nn.Parameter(init_scales)
         else:
             self.register_parameter("group_scales", None)
+
+    @torch.no_grad()
+    def reset_mse_optimal_scales(
+        self,
+        *,
+        num_grid_points: int = MSE_GRID_POINTS_DEFAULT,
+        min_ratio: float = MSE_MIN_RATIO_DEFAULT,
+        max_ratio: float = MSE_MAX_RATIO_DEFAULT,
+    ) -> None:
+        """사전학습 가중치 주입 후 현재 `self.weight`에 대해 `G=32` MSE-Optimal 스케일을 재초기화한다."""
+        if self.scheme == "FP32" or self.group_scales is None:
+            return
+        optimal = compute_mse_optimal_block_scales(
+            self.weight.detach(),
+            self.scheme,
+            num_grid_points=num_grid_points,
+            min_ratio=min_ratio,
+            max_ratio=max_ratio,
+        )
+        self.group_scales.copy_(optimal)
 
     def quantize_master_weight(self) -> torch.Tensor:
         """마스터 가중치를 현재 스킴의 FP32 가짜 양자화 텐서로 변환한다."""
@@ -314,7 +484,7 @@ class QuantizedLinear(nn.Module):
 
 
 class QuantizedEmbedding(nn.Module):
-    """250k급 다국어 어휘 테이블에서 조회된 행만 즉시 가짜 양자화하는 K-Quant 임베딩 레이어."""
+    """250k급 다국어 어휘 테이블에서 조회된 행만 즉시 가짜 양자화하는 K-Quant 임베딩 레이어 (`D-010`)."""
 
     def __init__(
         self,
@@ -322,7 +492,10 @@ class QuantizedEmbedding(nn.Module):
         embedding_dim: int,
         scheme: str = "Q4_K",
         *,
-        initial_scale: float = 0.05,
+        initial_scale: float | None = None,
+        mse_grid_points: int = MSE_GRID_POINTS_DEFAULT,
+        mse_min_ratio: float = MSE_MIN_RATIO_DEFAULT,
+        mse_max_ratio: float = MSE_MAX_RATIO_DEFAULT,
     ) -> None:
         super().__init__()
         if isinstance(num_embeddings, bool) or num_embeddings <= 0:
@@ -330,7 +503,7 @@ class QuantizedEmbedding(nn.Module):
         validate_superblock_dim(embedding_dim, "embedding_dim")
         if scheme not in {"Q4_K", "Q3_K", "FP32"}:
             raise ValueError(f"Embedding scheme must be 'Q4_K', 'Q3_K', or 'FP32', got {scheme!r}")
-        if initial_scale <= 0.0:
+        if initial_scale is not None and initial_scale <= 0.0:
             raise ValueError(f"initial_scale must be positive, got {initial_scale}")
 
         self.num_embeddings: int = num_embeddings
@@ -344,11 +517,43 @@ class QuantizedEmbedding(nn.Module):
 
         if scheme != "FP32":
             num_groups = embedding_dim // SUBBLOCK_SIZE_DEFAULT
-            self.group_scales: nn.Parameter | None = nn.Parameter(
-                torch.full((num_embeddings, num_groups), float(initial_scale), dtype=torch.float32)
-            )
+            if initial_scale is None:
+                init_scales = compute_mse_optimal_block_scales(
+                    self.weight.detach(),
+                    scheme,
+                    num_grid_points=mse_grid_points,
+                    min_ratio=mse_min_ratio,
+                    max_ratio=mse_max_ratio,
+                )
+            else:
+                init_scales = torch.full(
+                    (num_embeddings, num_groups),
+                    max(float(initial_scale), QUANT_SCALE_MIN),
+                    dtype=torch.float32,
+                )
+            self.group_scales: nn.Parameter | None = nn.Parameter(init_scales)
         else:
             self.register_parameter("group_scales", None)
+
+    @torch.no_grad()
+    def reset_mse_optimal_scales(
+        self,
+        *,
+        num_grid_points: int = MSE_GRID_POINTS_DEFAULT,
+        min_ratio: float = MSE_MIN_RATIO_DEFAULT,
+        max_ratio: float = MSE_MAX_RATIO_DEFAULT,
+    ) -> None:
+        """사전학습 어휘 임베딩 주입 후 `G=32` MSE-Optimal 스케일을 청크 단위로 재초기화한다."""
+        if self.scheme == "FP32" or self.group_scales is None:
+            return
+        optimal = compute_mse_optimal_block_scales(
+            self.weight.detach(),
+            self.scheme,
+            num_grid_points=num_grid_points,
+            min_ratio=min_ratio,
+            max_ratio=max_ratio,
+        )
+        self.group_scales.copy_(optimal)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         gathered_weights = F.embedding(input_ids, self.weight)

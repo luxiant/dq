@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import tomllib
 
@@ -117,7 +118,10 @@ def _require_float(section: Mapping[str, object], key: str, section_label: str) 
     value = section[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{section_label}.{key} must be a float, got {value!r}")
-    return float(value)
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"{section_label}.{key} must be finite, got {value!r}")
+    return parsed
 
 
 def _require_bool(section: Mapping[str, object], key: str, section_label: str) -> bool:
@@ -153,7 +157,7 @@ def _require_float_triple(
         raise ValueError(f"{section_label}.{key} must be a list of exactly 3 floats, got {value!r}")
     parsed: list[float] = []
     for item in value:
-        if isinstance(item, bool) or not isinstance(item, (int, float)):
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(float(item)):
             raise ValueError(f"{section_label}.{key} contains non-float entry: {item!r}")
         parsed.append(float(item))
     return (parsed[0], parsed[1], parsed[2])
@@ -168,6 +172,7 @@ class ModelConfig:
     hidden_dim: int
     ffn_dim: int
     pooling_mode: str
+    tokenizer_padding_side: str
 
 
 @dataclass(frozen=True)
@@ -180,21 +185,29 @@ class QuantizationConfig:
     attention_scheme: str
     late_ffn_scheme: str
     norm_scheme: str
-    initial_lsq_step: float
-    initial_seq_alpha: float
+    mse_init_grid_points: int
+    mse_init_min_ratio: float
+    mse_init_max_ratio: float
+    scale_max_rel_step: float
+    min_quant_scale: float
 
 
 @dataclass(frozen=True)
 class LossConfig:
     teacher_qwen_weight: float
     teacher_bge_weight: float
-    minmax_eps: float
+    zscore_eps: float
     tau_kd: float
-    tau_student: float
+    tau_nce: float
     false_negative_margin: float
     weight_sd_kl: float
-    weight_masked_infonce: float
-    weight_gor: float
+    weight_mp_nce: float
+    weight_quarto: float
+    lambda_ad: float
+    quarto_ref_length: float
+    quarto_min_weight: float
+    quarto_max_weight: float
+    self_teacher_layer_index: int
 
 
 @dataclass(frozen=True)
@@ -213,13 +226,35 @@ class DataConfig:
 @dataclass(frozen=True)
 class TrainingConfig:
     seed: int
-    learning_rate_stage1: float
-    learning_rate_stage2: float
-    weight_decay_stage1: float
-    weight_decay_stage2: float
+    epochs: int
+    micro_batch_size: int
+    effective_batch_size: int
+    warmup_ratio: float
+    lr_linear: float
+    lr_embedding: float
+    lr_quant_scale: float
+    lr_norm_bias: float
+    wd_linear: float
+    wd_embedding: float
+    wd_quant_scale: float
+    wd_norm_bias: float
+    grad_scaler_init_scale: float
+    grad_scaler_growth_interval: int
+    use_gradient_checkpointing: bool
+    gradient_checkpointing_use_reentrant: bool
     max_grad_norm: float
     dry_run_steps: int
     checkpoint_interval_steps: int
+    save_every_steps: int = 100
+    merge_last_k_epochs: int = 2
+    eval_batch_size: int = 32
+    dryrun_eval_queries: int = 100
+    bootstrap_resamples: int = 1000
+    student_max_seq_length: int = 512
+
+    @property
+    def dryrun_steps(self) -> int:
+        return self.dry_run_steps
 
 
 @dataclass(frozen=True)
@@ -257,6 +292,9 @@ class RuntimeConfig:
     bge_m3_dense_weight: float
     bge_m3_sparse_weight: float
     bge_m3_colbert_weight: float
+    student_attn_implementation: str = "sdpa"
+    phase1c_dryrun_report_filename: str = "phase1c_dryrun_report.json"
+    full_corpus_top_k: int = 100
 
 
 @dataclass(frozen=True)
@@ -303,6 +341,7 @@ def _parse_model_section(raw_section: Mapping[str, object]) -> ModelConfig:
         "hidden_dim",
         "ffn_dim",
         "pooling_mode",
+        "tokenizer_padding_side",
     })
     _require_exact_keys(raw_section, expected, "[model]")
     config = ModelConfig(
@@ -313,11 +352,17 @@ def _parse_model_section(raw_section: Mapping[str, object]) -> ModelConfig:
         hidden_dim=_require_int(raw_section, "hidden_dim", "[model]"),
         ffn_dim=_require_int(raw_section, "ffn_dim", "[model]"),
         pooling_mode=_require_str(raw_section, "pooling_mode", "[model]"),
+        tokenizer_padding_side=_require_str(raw_section, "tokenizer_padding_side", "[model]"),
     )
     if config.num_layers <= 0:
         raise ValueError(f"[model].num_layers must be positive, got {config.num_layers}")
     if config.pooling_mode != "cls":
         raise ValueError(f"[model].pooling_mode must be 'cls' per D-001, got {config.pooling_mode!r}")
+    if config.tokenizer_padding_side != "right":
+        raise ValueError(
+            f"[model].tokenizer_padding_side must be 'right' for position-0 [CLS] pooling per D-010, "
+            f"got {config.tokenizer_padding_side!r}"
+        )
     return config
 
 
@@ -331,8 +376,11 @@ def _parse_quantization_section(raw_section: Mapping[str, object]) -> Quantizati
         "attention_scheme",
         "late_ffn_scheme",
         "norm_scheme",
-        "initial_lsq_step",
-        "initial_seq_alpha",
+        "mse_init_grid_points",
+        "mse_init_min_ratio",
+        "mse_init_max_ratio",
+        "scale_max_rel_step",
+        "min_quant_scale",
     })
     _require_exact_keys(raw_section, expected, "[quantization]")
     config = QuantizationConfig(
@@ -344,8 +392,11 @@ def _parse_quantization_section(raw_section: Mapping[str, object]) -> Quantizati
         attention_scheme=_require_str(raw_section, "attention_scheme", "[quantization]"),
         late_ffn_scheme=_require_str(raw_section, "late_ffn_scheme", "[quantization]"),
         norm_scheme=_require_str(raw_section, "norm_scheme", "[quantization]"),
-        initial_lsq_step=_require_float(raw_section, "initial_lsq_step", "[quantization]"),
-        initial_seq_alpha=_require_float(raw_section, "initial_seq_alpha", "[quantization]"),
+        mse_init_grid_points=_require_int(raw_section, "mse_init_grid_points", "[quantization]"),
+        mse_init_min_ratio=_require_float(raw_section, "mse_init_min_ratio", "[quantization]"),
+        mse_init_max_ratio=_require_float(raw_section, "mse_init_max_ratio", "[quantization]"),
+        scale_max_rel_step=_require_float(raw_section, "scale_max_rel_step", "[quantization]"),
+        min_quant_scale=_require_float(raw_section, "min_quant_scale", "[quantization]"),
     )
     for scheme_name, scheme_val in (
         ("embedding_scheme", config.embedding_scheme),
@@ -372,8 +423,20 @@ def _parse_quantization_section(raw_section: Mapping[str, object]) -> Quantizati
         )
     if config.early_layer_cutoff < 0:
         raise ValueError("[quantization].early_layer_cutoff must be non-negative")
-    if config.initial_lsq_step <= 0.0 or config.initial_seq_alpha <= 0.0:
-        raise ValueError("initial_lsq_step and initial_seq_alpha must be strictly positive")
+    if config.mse_init_grid_points < 2:
+        raise ValueError(
+            f"[quantization].mse_init_grid_points must be >= 2 per D-010, got {config.mse_init_grid_points}"
+        )
+    if config.mse_init_min_ratio <= 0.0 or config.mse_init_max_ratio <= config.mse_init_min_ratio:
+        raise ValueError(
+            "[quantization] requires 0.0 < mse_init_min_ratio < mse_init_max_ratio per D-010"
+        )
+    if config.scale_max_rel_step <= 0.0 or config.scale_max_rel_step >= 1.0:
+        raise ValueError(
+            f"[quantization].scale_max_rel_step must be in (0.0, 1.0), got {config.scale_max_rel_step}"
+        )
+    if config.min_quant_scale <= 0.0:
+        raise ValueError("[quantization].min_quant_scale must be strictly positive")
     return config
 
 
@@ -381,38 +444,61 @@ def _parse_loss_section(raw_section: Mapping[str, object]) -> LossConfig:
     expected = frozenset({
         "teacher_qwen_weight",
         "teacher_bge_weight",
-        "minmax_eps",
+        "zscore_eps",
         "tau_kd",
-        "tau_student",
+        "tau_nce",
         "false_negative_margin",
         "weight_sd_kl",
-        "weight_masked_infonce",
-        "weight_gor",
+        "weight_mp_nce",
+        "weight_quarto",
+        "lambda_ad",
+        "quarto_ref_length",
+        "quarto_min_weight",
+        "quarto_max_weight",
+        "self_teacher_layer_index",
     })
     _require_exact_keys(raw_section, expected, "[loss]")
     config = LossConfig(
         teacher_qwen_weight=_require_float(raw_section, "teacher_qwen_weight", "[loss]"),
         teacher_bge_weight=_require_float(raw_section, "teacher_bge_weight", "[loss]"),
-        minmax_eps=_require_float(raw_section, "minmax_eps", "[loss]"),
+        zscore_eps=_require_float(raw_section, "zscore_eps", "[loss]"),
         tau_kd=_require_float(raw_section, "tau_kd", "[loss]"),
-        tau_student=_require_float(raw_section, "tau_student", "[loss]"),
+        tau_nce=_require_float(raw_section, "tau_nce", "[loss]"),
         false_negative_margin=_require_float(raw_section, "false_negative_margin", "[loss]"),
         weight_sd_kl=_require_float(raw_section, "weight_sd_kl", "[loss]"),
-        weight_masked_infonce=_require_float(raw_section, "weight_masked_infonce", "[loss]"),
-        weight_gor=_require_float(raw_section, "weight_gor", "[loss]"),
+        weight_mp_nce=_require_float(raw_section, "weight_mp_nce", "[loss]"),
+        weight_quarto=_require_float(raw_section, "weight_quarto", "[loss]"),
+        lambda_ad=_require_float(raw_section, "lambda_ad", "[loss]"),
+        quarto_ref_length=_require_float(raw_section, "quarto_ref_length", "[loss]"),
+        quarto_min_weight=_require_float(raw_section, "quarto_min_weight", "[loss]"),
+        quarto_max_weight=_require_float(raw_section, "quarto_max_weight", "[loss]"),
+        self_teacher_layer_index=_require_int(raw_section, "self_teacher_layer_index", "[loss]"),
     )
     if config.teacher_qwen_weight < 0.0 or config.teacher_bge_weight < 0.0:
         raise ValueError("Teacher combination weights must be non-negative")
     if (config.teacher_qwen_weight + config.teacher_bge_weight) <= 0.0:
         raise ValueError("Sum of teacher weights must be positive")
-    if config.minmax_eps <= 0.0:
-        raise ValueError("[loss].minmax_eps must be positive")
-    if config.tau_kd <= 0.0 or config.tau_student <= 0.0:
-        raise ValueError("Distillation temperatures tau_kd and tau_student must be positive")
+    if config.zscore_eps <= 0.0:
+        raise ValueError("[loss].zscore_eps must be positive")
+    if config.tau_kd <= 0.0 or config.tau_nce <= 0.0:
+        raise ValueError("Distillation temperatures tau_kd and tau_nce must be positive")
     if config.false_negative_margin < 0.0:
         raise ValueError("[loss].false_negative_margin must be non-negative")
-    if config.weight_sd_kl < 0.0 or config.weight_masked_infonce < 0.0 or config.weight_gor < 0.0:
-        raise ValueError("Distillation term weights must be non-negative")
+    if (
+        config.weight_sd_kl < 0.0
+        or config.weight_mp_nce < 0.0
+        or config.weight_quarto < 0.0
+        or config.lambda_ad < 0.0
+    ):
+        raise ValueError("Distillation term weights must be non-negative (lambda_ad >= 0.0)")
+    if config.quarto_ref_length <= 1.0:
+        raise ValueError(
+            f"[loss].quarto_ref_length must be > 1.0 per D-010, got {config.quarto_ref_length}"
+        )
+    if config.quarto_min_weight <= 0.0 or config.quarto_max_weight < config.quarto_min_weight:
+        raise ValueError("[loss] requires 0.0 < quarto_min_weight <= quarto_max_weight")
+    if config.self_teacher_layer_index < 0:
+        raise ValueError("[loss].self_teacher_layer_index must be non-negative")
     return config
 
 
@@ -442,7 +528,7 @@ def _parse_data_section(raw_section: Mapping[str, object]) -> DataConfig:
     )
     if not is_allowed_dataset(config.dataset_name):
         raise ValueError(
-            f"Disallowed dataset {config.dataset_name!r}: Phase 0 only permits 'miracl' (D-005)"
+            f"Disallowed dataset {config.dataset_name!r}: only 'miracl' is permitted (D-005)"
         )
     if len(set(config.languages)) != len(config.languages):
         raise ValueError("[data].languages must not contain duplicate language codes")
@@ -461,36 +547,172 @@ def _parse_data_section(raw_section: Mapping[str, object]) -> DataConfig:
     return config
 
 
-def _parse_training_section(raw_section: Mapping[str, object]) -> TrainingConfig:
-    expected = frozenset({
+def _parse_training_section(
+    raw_section: Mapping[str, object],
+    *,
+    require_phase1c_keys: bool = False,
+) -> TrainingConfig:
+    base_expected = frozenset({
         "seed",
-        "learning_rate_stage1",
-        "learning_rate_stage2",
-        "weight_decay_stage1",
-        "weight_decay_stage2",
+        "epochs",
+        "micro_batch_size",
+        "effective_batch_size",
+        "warmup_ratio",
+        "lr_linear",
+        "lr_embedding",
+        "lr_quant_scale",
+        "lr_norm_bias",
+        "wd_linear",
+        "wd_embedding",
+        "wd_quant_scale",
+        "wd_norm_bias",
+        "grad_scaler_init_scale",
+        "grad_scaler_growth_interval",
+        "use_gradient_checkpointing",
+        "gradient_checkpointing_use_reentrant",
         "max_grad_norm",
         "dry_run_steps",
         "checkpoint_interval_steps",
     })
+    phase1c_extra = frozenset({
+        "save_every_steps",
+        "merge_last_k_epochs",
+        "eval_batch_size",
+        "dryrun_eval_queries",
+        "bootstrap_resamples",
+        "student_max_seq_length",
+    })
+    expected = (base_expected | phase1c_extra) if require_phase1c_keys else base_expected
     _require_exact_keys(raw_section, expected, "[training]")
+
+    save_every_steps = (
+        _require_int(raw_section, "save_every_steps", "[training]")
+        if require_phase1c_keys
+        else 100
+    )
+    merge_last_k_epochs = (
+        _require_int(raw_section, "merge_last_k_epochs", "[training]")
+        if require_phase1c_keys
+        else 2
+    )
+    eval_batch_size = (
+        _require_int(raw_section, "eval_batch_size", "[training]")
+        if require_phase1c_keys
+        else 32
+    )
+    dryrun_eval_queries = (
+        _require_int(raw_section, "dryrun_eval_queries", "[training]")
+        if require_phase1c_keys
+        else 100
+    )
+    bootstrap_resamples = (
+        _require_int(raw_section, "bootstrap_resamples", "[training]")
+        if require_phase1c_keys
+        else 1000
+    )
+    student_max_seq_length = (
+        _require_int(raw_section, "student_max_seq_length", "[training]")
+        if require_phase1c_keys
+        else 512
+    )
+
     config = TrainingConfig(
         seed=_require_int(raw_section, "seed", "[training]"),
-        learning_rate_stage1=_require_float(raw_section, "learning_rate_stage1", "[training]"),
-        learning_rate_stage2=_require_float(raw_section, "learning_rate_stage2", "[training]"),
-        weight_decay_stage1=_require_float(raw_section, "weight_decay_stage1", "[training]"),
-        weight_decay_stage2=_require_float(raw_section, "weight_decay_stage2", "[training]"),
+        epochs=_require_int(raw_section, "epochs", "[training]"),
+        micro_batch_size=_require_int(raw_section, "micro_batch_size", "[training]"),
+        effective_batch_size=_require_int(raw_section, "effective_batch_size", "[training]"),
+        warmup_ratio=_require_float(raw_section, "warmup_ratio", "[training]"),
+        lr_linear=_require_float(raw_section, "lr_linear", "[training]"),
+        lr_embedding=_require_float(raw_section, "lr_embedding", "[training]"),
+        lr_quant_scale=_require_float(raw_section, "lr_quant_scale", "[training]"),
+        lr_norm_bias=_require_float(raw_section, "lr_norm_bias", "[training]"),
+        wd_linear=_require_float(raw_section, "wd_linear", "[training]"),
+        wd_embedding=_require_float(raw_section, "wd_embedding", "[training]"),
+        wd_quant_scale=_require_float(raw_section, "wd_quant_scale", "[training]"),
+        wd_norm_bias=_require_float(raw_section, "wd_norm_bias", "[training]"),
+        grad_scaler_init_scale=_require_float(
+            raw_section, "grad_scaler_init_scale", "[training]"
+        ),
+        grad_scaler_growth_interval=_require_int(
+            raw_section, "grad_scaler_growth_interval", "[training]"
+        ),
+        use_gradient_checkpointing=_require_bool(
+            raw_section, "use_gradient_checkpointing", "[training]"
+        ),
+        gradient_checkpointing_use_reentrant=_require_bool(
+            raw_section, "gradient_checkpointing_use_reentrant", "[training]"
+        ),
         max_grad_norm=_require_float(raw_section, "max_grad_norm", "[training]"),
         dry_run_steps=_require_int(raw_section, "dry_run_steps", "[training]"),
-        checkpoint_interval_steps=_require_int(raw_section, "checkpoint_interval_steps", "[training]"),
+        checkpoint_interval_steps=_require_int(
+            raw_section, "checkpoint_interval_steps", "[training]"
+        ),
+        save_every_steps=save_every_steps,
+        merge_last_k_epochs=merge_last_k_epochs,
+        eval_batch_size=eval_batch_size,
+        dryrun_eval_queries=dryrun_eval_queries,
+        bootstrap_resamples=bootstrap_resamples,
+        student_max_seq_length=student_max_seq_length,
     )
-    if config.learning_rate_stage1 <= 0.0 or config.learning_rate_stage2 <= 0.0:
-        raise ValueError("Learning rates must be strictly positive")
-    if config.weight_decay_stage1 < 0.0 or config.weight_decay_stage2 < 0.0:
-        raise ValueError("Weight decay values must be non-negative")
+    if config.epochs <= 0:
+        raise ValueError(f"[training].epochs must be positive, got {config.epochs}")
+    if config.micro_batch_size <= 0 or config.effective_batch_size <= 0:
+        raise ValueError("micro_batch_size and effective_batch_size must be strictly positive")
+    if config.effective_batch_size % config.micro_batch_size != 0:
+        raise ValueError(
+            f"[training].effective_batch_size ({config.effective_batch_size}) must be divisible by "
+            f"micro_batch_size ({config.micro_batch_size}) for GradCache chunking (D-010)"
+        )
+    if config.warmup_ratio <= 0.0 or config.warmup_ratio >= 1.0:
+        raise ValueError(f"[training].warmup_ratio must be in (0.0, 1.0), got {config.warmup_ratio}")
+    if (
+        config.lr_linear <= 0.0
+        or config.lr_embedding <= 0.0
+        or config.lr_quant_scale <= 0.0
+        or config.lr_norm_bias <= 0.0
+    ):
+        raise ValueError("All 4 parameter-group learning rates must be strictly positive")
+    if config.wd_linear < 0.0:
+        raise ValueError("[training].wd_linear must be non-negative")
+    if config.wd_embedding != 0.0:
+        raise ValueError(
+            f"[training].wd_embedding must be 0.0 per D-010 (embedding_weight_decay_is_zero), "
+            f"got {config.wd_embedding}"
+        )
+    if config.wd_quant_scale != 0.0:
+        raise ValueError(
+            f"[training].wd_quant_scale must be 0.0 per D-010 (quant_scale_weight_decay_is_zero), "
+            f"got {config.wd_quant_scale}"
+        )
+    if config.wd_norm_bias != 0.0:
+        raise ValueError(
+            f"[training].wd_norm_bias must be 0.0 per D-010 (norm_and_bias_weight_decay_is_zero), "
+            f"got {config.wd_norm_bias}"
+        )
+    if config.grad_scaler_init_scale <= 0.0 or config.grad_scaler_growth_interval <= 0:
+        raise ValueError("GradScaler init_scale and growth_interval must be strictly positive")
+    if config.use_gradient_checkpointing and config.gradient_checkpointing_use_reentrant:
+        raise ValueError(
+            "[training].gradient_checkpointing_use_reentrant must be false per D-010"
+        )
     if config.max_grad_norm <= 0.0:
         raise ValueError("[training].max_grad_norm must be positive")
     if config.dry_run_steps <= 0 or config.checkpoint_interval_steps <= 0:
         raise ValueError("dry_run_steps and checkpoint_interval_steps must be positive")
+    if config.save_every_steps <= 0:
+        raise ValueError(f"[training].save_every_steps must be positive, got {config.save_every_steps}")
+    if config.merge_last_k_epochs < 1 or config.merge_last_k_epochs > config.epochs:
+        raise ValueError(
+            f"[training].merge_last_k_epochs ({config.merge_last_k_epochs}) must be in 1..epochs ({config.epochs})"
+        )
+    if config.eval_batch_size <= 0 or config.dryrun_eval_queries <= 0:
+        raise ValueError("eval_batch_size and dryrun_eval_queries must be strictly positive")
+    if config.bootstrap_resamples <= 0:
+        raise ValueError(f"[training].bootstrap_resamples must be positive, got {config.bootstrap_resamples}")
+    if config.student_max_seq_length <= 1:
+        raise ValueError(
+            f"[training].student_max_seq_length must be > 1, got {config.student_max_seq_length}"
+        )
     return config
 
 
@@ -582,6 +804,9 @@ def _parse_runtime_section(raw_section: Mapping[str, object]) -> RuntimeConfig:
         "bge_m3_dense_weight",
         "bge_m3_sparse_weight",
         "bge_m3_colbert_weight",
+        "student_attn_implementation",
+        "phase1c_dryrun_report_filename",
+        "full_corpus_top_k",
     })
     _require_exact_keys(raw_section, expected, "[runtime]")
     config = RuntimeConfig(
@@ -594,6 +819,13 @@ def _parse_runtime_section(raw_section: Mapping[str, object]) -> RuntimeConfig:
         bge_m3_dense_weight=_require_float(raw_section, "bge_m3_dense_weight", "[runtime]"),
         bge_m3_sparse_weight=_require_float(raw_section, "bge_m3_sparse_weight", "[runtime]"),
         bge_m3_colbert_weight=_require_float(raw_section, "bge_m3_colbert_weight", "[runtime]"),
+        student_attn_implementation=_require_str(
+            raw_section, "student_attn_implementation", "[runtime]"
+        ),
+        phase1c_dryrun_report_filename=_require_str(
+            raw_section, "phase1c_dryrun_report_filename", "[runtime]"
+        ),
+        full_corpus_top_k=_require_int(raw_section, "full_corpus_top_k", "[runtime]"),
     )
     if config.amp_dtype not in VALID_AMP_DTYPES:
         raise ValueError(
@@ -615,6 +847,18 @@ def _parse_runtime_section(raw_section: Mapping[str, object]) -> RuntimeConfig:
     if abs(hybrid_weight_sum - 1.0) > 1.0e-6:
         raise ValueError(
             f"BGE-M3 hybrid weights must sum to 1.0 per D-008, got {hybrid_weight_sum:.6f}"
+        )
+    if config.student_attn_implementation not in VALID_ATTN_IMPLEMENTATIONS:
+        raise ValueError(
+            f"[runtime].student_attn_implementation must be one of "
+            f"{sorted(VALID_ATTN_IMPLEMENTATIONS)}, got {config.student_attn_implementation!r}"
+        )
+    _validate_json_basename(
+        config.phase1c_dryrun_report_filename, "[runtime].phase1c_dryrun_report_filename"
+    )
+    if config.full_corpus_top_k < 10:
+        raise ValueError(
+            f"[runtime].full_corpus_top_k must be >= 10 for @10 metrics, got {config.full_corpus_top_k}"
         )
     return config
 
@@ -697,14 +941,21 @@ def _parse_teacher_extract_section(raw_section: Mapping[str, object]) -> Teacher
     return config
 
 
-def _parse_base_sections(raw_config: Mapping[str, object]) -> Phase0Config:
+def _parse_base_sections(
+    raw_config: Mapping[str, object],
+    *,
+    require_phase1c_training_keys: bool = False,
+) -> Phase0Config:
     model = _parse_model_section(_require_mapping(raw_config["model"], "[model]"))
     quantization = _parse_quantization_section(
         _require_mapping(raw_config["quantization"], "[quantization]")
     )
     loss = _parse_loss_section(_require_mapping(raw_config["loss"], "[loss]"))
     data = _parse_data_section(_require_mapping(raw_config["data"], "[data]"))
-    training = _parse_training_section(_require_mapping(raw_config["training"], "[training]"))
+    training = _parse_training_section(
+        _require_mapping(raw_config["training"], "[training]"),
+        require_phase1c_keys=require_phase1c_training_keys,
+    )
     paths = _parse_paths_section(_require_mapping(raw_config["paths"], "[paths]"))
 
     validate_superblock_dim(
@@ -723,6 +974,16 @@ def _parse_base_sections(raw_config: Mapping[str, object]) -> Phase0Config:
         raise ValueError(
             "[quantization].early_layer_cutoff cannot exceed [model].num_layers"
         )
+    if loss.self_teacher_layer_index >= model.num_layers:
+        raise ValueError(
+            f"[loss].self_teacher_layer_index ({loss.self_teacher_layer_index}) must be < "
+            f"[model].num_layers ({model.num_layers})"
+        )
+    if training.effective_batch_size != data.batch_size:
+        raise ValueError(
+            f"[training].effective_batch_size ({training.effective_batch_size}) must match "
+            f"[data].batch_size ({data.batch_size})"
+        )
 
     return Phase0Config(
         model=model,
@@ -735,15 +996,15 @@ def _parse_base_sections(raw_config: Mapping[str, object]) -> Phase0Config:
 
 
 def parse_phase0_config(raw_config: Mapping[str, object]) -> Phase0Config:
-    """파싱된 TOML 매핑 전체에 대해 Phase 0 키 완전성 및 D-001~D-006 도메인 제약을 검증한다."""
+    """파싱된 TOML 매핑 전체에 대해 Phase 0 기본 키 완전성 및 D-001~D-010 도메인 제약을 검증한다."""
     _require_exact_keys(raw_config, _PHASE0_TOP_SECTIONS, "root")
     return _parse_base_sections(raw_config)
 
 
 def parse_phase1_config(raw_config: Mapping[str, object]) -> Phase1Config:
-    """Phase 0 기본 섹션과 Phase 1 확장 섹션(`[storage]`, `[miracl_prep]`, `[runtime]`, `[teacher_extract]`)을 모두 엄격 검증한다."""
+    """기본 섹션과 Phase 1 확장 섹션(`[storage]`, `[miracl_prep]`, `[runtime]`, `[teacher_extract]`)을 모두 엄격 검증한다."""
     _require_exact_keys(raw_config, _PHASE1_TOP_SECTIONS, "root")
-    base = _parse_base_sections(raw_config)
+    base = _parse_base_sections(raw_config, require_phase1c_training_keys=True)
     storage = _parse_storage_section(_require_mapping(raw_config["storage"], "[storage]"))
     miracl_prep = _parse_miracl_prep_section(
         _require_mapping(raw_config["miracl_prep"], "[miracl_prep]")

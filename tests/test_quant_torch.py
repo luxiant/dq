@@ -1,16 +1,30 @@
-"""혼합 K-Quant (`Q4_K`/`Q3_K` LSQ, `Q2_K` SEQ, `FP32`) 이산화·정렬·STE 기울기 테스트."""
+"""혼합 K-Quant 이산화·정렬·MSE-Optimal 초기화·±10% 스케일 클램핑·4그룹 AdamW 및 STE 기울기 테스트."""
 
 from __future__ import annotations
 
+import math
 import pytest
 import torch
+from torch import nn
 
 from dq_embedder.quant import (
+    QUANT_SCALE_MIN,
     QuantizedEmbedding,
     QuantizedLinear,
+    clamp_quant_scale_updates,
+    compute_mse_optimal_block_scales,
+    fake_quantize_kquant_groups,
     fake_quantize_lsq,
     fake_quantize_seq,
+    get_lsq_bounds,
     select_layer_quant_scheme,
+)
+from dq_embedder.schedule import (
+    PARAM_GROUP_NORM_AND_BIAS,
+    PARAM_GROUP_QUANT_SCALE,
+    PARAM_GROUP_TRANSFORMER_LINEAR,
+    PARAM_GROUP_WORD_EMBEDDING,
+    build_four_group_adamw_param_groups,
 )
 
 
@@ -63,9 +77,76 @@ def test_reject_non_superblock_aligned_modules() -> None:
 
 
 @pytest.mark.parametrize("scheme", ["Q4_K", "Q3_K", "Q2_K"])
-def test_propagate_nonzero_ste_gradients_on_linear(scheme: str) -> None:
+def test_mse_optimal_init_beats_classic_lsq_absmean_and_respects_floor(scheme: str) -> None:
+    torch.manual_seed(2026)
+    # 무거운 꼬리(outlier)가 섞인 실제 Transformer 가중치 분포 모사 (16 x 256 = 128개 G=32 블록)
+    core = torch.randn(16, 256, dtype=torch.float32) * 0.08
+    outliers = (torch.rand(16, 256, dtype=torch.float32) < 0.05).to(torch.float32) * (
+        torch.randn(16, 256, dtype=torch.float32) * 0.65
+    )
+    weights = core + outliers
+
+    mse_scales = compute_mse_optimal_block_scales(weights, scheme)
+    assert mse_scales.shape == (16, 8)
+    assert bool((mse_scales >= QUANT_SCALE_MIN).all())
+
+    grouped = weights.reshape(16, 8, 32)
+    abs_mean = grouped.abs().mean(dim=-1)
+    if scheme in {"Q4_K", "Q3_K"}:
+        _, q_max = get_lsq_bounds(scheme)
+        absmean_scales = torch.clamp(2.0 * abs_mean / math.sqrt(float(q_max)), min=QUANT_SCALE_MIN)
+    else:
+        absmean_scales = torch.clamp(2.0 * abs_mean, min=QUANT_SCALE_MIN)
+
+    recon_mse_opt = (fake_quantize_kquant_groups(weights, mse_scales, scheme) - weights).pow(2).mean()
+    recon_absmean = (
+        fake_quantize_kquant_groups(weights, absmean_scales, scheme) - weights
+    ).pow(2).mean()
+    assert float(recon_mse_opt.item()) < float(recon_absmean.item())
+
+    # 영행렬 블록에서도 최소 1e-7 하한 보장
+    zero_scales = compute_mse_optimal_block_scales(torch.zeros(2, 256, dtype=torch.float32), scheme)
+    assert torch.allclose(zero_scales, torch.full((2, 8), QUANT_SCALE_MIN))
+
+
+def test_clamp_quant_scale_updates_within_ten_percent_and_floor() -> None:
+    prev = torch.tensor([0.10, 0.10, 0.10, 1.0e-7], dtype=torch.float32)
+    updated = torch.tensor([0.25, 0.02, 0.106, 1.0e-9], dtype=torch.float32)
+
+    clamped = clamp_quant_scale_updates(prev, updated, max_rel_delta=0.10, min_scale=1.0e-7)
+    expected = torch.tensor([0.11, 0.09, 0.106, 1.0e-7], dtype=torch.float32)
+    assert torch.allclose(clamped, expected, atol=1.0e-9)
+    assert bool((clamped >= QUANT_SCALE_MIN).all())
+
+
+def test_build_four_group_adamw_enforces_zero_wd_on_non_linear_groups() -> None:
+    class _ToyQatStudent(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embeddings = QuantizedEmbedding(32, 256, scheme="Q4_K")
+            self.embed_norm = nn.LayerNorm(256)
+            self.proj = QuantizedLinear(256, 256, scheme="Q4_K", has_bias=True)
+
+    toy = _ToyQatStudent()
+    groups = build_four_group_adamw_param_groups(toy)
+    by_name = {g["group_name"]: g for g in groups}
+
+    assert set(by_name.keys()) == {
+        PARAM_GROUP_TRANSFORMER_LINEAR,
+        PARAM_GROUP_WORD_EMBEDDING,
+        PARAM_GROUP_QUANT_SCALE,
+        PARAM_GROUP_NORM_AND_BIAS,
+    }
+    assert by_name[PARAM_GROUP_TRANSFORMER_LINEAR]["weight_decay"] == pytest.approx(0.01)
+    assert by_name[PARAM_GROUP_WORD_EMBEDDING]["weight_decay"] == 0.0
+    assert by_name[PARAM_GROUP_QUANT_SCALE]["weight_decay"] == 0.0
+    assert by_name[PARAM_GROUP_NORM_AND_BIAS]["weight_decay"] == 0.0
+
+
+@pytest.mark.parametrize("scheme", ["Q4_K", "Q3_K", "Q2_K"])
+def test_propagate_nonzero_ste_gradients_on_default_mse_initialized_linear(scheme: str) -> None:
     torch.manual_seed(123)
-    layer = QuantizedLinear(in_features=256, out_features=16, scheme=scheme, initial_scale=0.1)
+    layer = QuantizedLinear(in_features=256, out_features=16, scheme=scheme)
     inputs = torch.randn(4, 256, dtype=torch.float32)
     loss = layer(inputs).pow(2).mean()
     loss.backward()
@@ -79,9 +160,9 @@ def test_propagate_nonzero_ste_gradients_on_linear(scheme: str) -> None:
     assert float(layer.group_scales.grad.abs().sum().item()) > 0.0
 
 
-def test_propagate_nonzero_ste_gradients_on_embedding() -> None:
+def test_propagate_nonzero_ste_gradients_on_default_mse_initialized_embedding() -> None:
     torch.manual_seed(456)
-    embedding = QuantizedEmbedding(num_embeddings=32, embedding_dim=256, scheme="Q4_K", initial_scale=0.05)
+    embedding = QuantizedEmbedding(num_embeddings=32, embedding_dim=256, scheme="Q4_K")
     token_ids = torch.tensor([[1, 5, 9], [2, 5, 12]], dtype=torch.long)
     output = embedding(token_ids)
     loss = output.pow(2).mean()

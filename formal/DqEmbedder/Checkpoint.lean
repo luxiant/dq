@@ -1,4 +1,5 @@
 import DqEmbedder.Config
+import DqEmbedder.Quant
 
 namespace DqEmbedder
 
@@ -82,5 +83,34 @@ theorem resume_restores_cursor
     (savedState : FP32MasterState) :
     (resume (saveAtomic store savedState)).map (·.cursor) = some savedState.cursor :=
   rfl
+
+def splitIntoBlocksAux (blockSize : Nat) : Nat → List Float → List (List Float)
+  | 0, _ => []
+  | _, [] => []
+  | fuel + 1, xs =>
+    if blockSize == 0 then
+      [xs]
+    else
+      xs.take blockSize :: splitIntoBlocksAux blockSize fuel (xs.drop blockSize)
+
+def splitIntoBlocks (blockSize : Nat) (xs : List Float) : List (List Float) :=
+  splitIntoBlocksAux blockSize xs.length xs
+
+/-- 병합된 FP32MasterState의 마스터 가중치로부터 G=32 블록별 MSE-Optimal 스케일을 재보정한다 (D-006, D-010). -/
+def recalibrateMergedMasterScales
+    (mergedState : FP32MasterState)
+    (scheme : QuantScheme := .q4_k)
+    (blockSize : Nat := subblockSize) : FP32MasterState :=
+  let blocks := splitIntoBlocks blockSize mergedState.masterWeights
+  let recalibratedScales := blocks.map (fun blk => selectMseOptimalScale scheme blk)
+  { mergedState with quantScales := recalibratedScales }
+
+/-- FP32MasterState 선형 평균 병합 직후 G=32 MSE-Optimal 스케일 재보정을 수행한다 (D-006, D-010). -/
+def mergeAndRecalibrateMasterStates
+    (stateA stateB : FP32MasterState)
+    (scheme : QuantScheme := .q4_k)
+    (alpha : Float := 0.5)
+    (blockSize : Nat := subblockSize) : FP32MasterState :=
+  recalibrateMergedMasterScales (mergeMasterStates stateA stateB alpha) scheme blockSize
 
 end DqEmbedder

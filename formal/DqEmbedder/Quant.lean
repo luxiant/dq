@@ -130,4 +130,126 @@ def steMaskSEQ (x alpha : Float) : Bool :=
   else
     steMask x (-alpha) alpha
 
+def quantScaleFloor : Float := 1.0e-7
+def mseMinRatio : Float := 0.45
+def mseMaxRatio : Float := 1.15
+def mseGridPoints : Nat := 61
+
+/-- 스킴별 단일 원소 가짜 양자화 디스패처 (D-003, D-010). -/
+def fakeQuantElem (scheme : QuantScheme) (x scale : Float) : Float :=
+  match scheme with
+  | .fp32 => x
+  | .q2_k => fakeQuantSEQ x scale
+  | .q4_k => fakeQuantLSQ .q4_k x scale
+  | .q3_k => fakeQuantLSQ .q3_k x scale
+
+/-- G=32 블록의 대칭 최대절댓값 기반 기준 스케일 s_minmax (최소 1e-7 보장, D-010). -/
+def blockMinmaxScale
+    (scheme : QuantScheme)
+    (blockWeights : List Float)
+    (minScale : Float := quantScaleFloor) : Float :=
+  let maxAbs := blockWeights.foldl
+    (fun acc w =>
+      let absW := if w < 0.0 then -w else w
+      if acc < absW then absW else acc)
+    0.0
+  let denom : Float :=
+    match scheme with
+    | .q4_k => 7.0
+    | .q3_k => 3.0
+    | .q2_k => 1.0
+    | .fp32 => 1.0
+  let raw := maxAbs / denom
+  if raw < minScale then minScale else raw
+
+/-- 주어진 스케일에서의 블록 평균 제곱 양자화 오차(MSE). -/
+def blockQuantMse (scheme : QuantScheme) (blockWeights : List Float) (scale : Float) : Float :=
+  match blockWeights.length with
+  | 0 => 0.0
+  | count =>
+    let sqErrSum := blockWeights.foldl
+      (fun acc w =>
+        let diff := fakeQuantElem scheme w scale - w
+        acc + diff * diff)
+      0.0
+    sqErrSum / Float.ofNat count
+
+/-- G=32 블록별 [0.45, 1.15] × s_minmax 61점 균등 격자 탐색 MSE-Optimal 스케일 선택 (최소 1e-7 보장, D-010). -/
+def selectMseOptimalScale
+    (scheme : QuantScheme)
+    (blockWeights : List Float)
+    (numGrid : Nat := mseGridPoints)
+    (minRatio : Float := mseMinRatio)
+    (maxRatio : Float := mseMaxRatio)
+    (minScale : Float := quantScaleFloor) : Float :=
+  match scheme with
+  | .fp32 => 1.0
+  | _ =>
+    let sMinmax := blockMinmaxScale scheme blockWeights minScale
+    let gridCount := if numGrid == 0 then 1 else numGrid
+    let steps := if gridCount ≤ 1 then 1 else gridCount - 1
+    let candidates := (List.range gridCount).map (fun k =>
+      let ratio :=
+        if gridCount ≤ 1 then minRatio
+        else minRatio + ((maxRatio - minRatio) * Float.ofNat k) / Float.ofNat steps
+      let rawScale := ratio * sMinmax
+      let scale := if rawScale < minScale then minScale else rawScale
+      (scale, blockQuantMse scheme blockWeights scale))
+    match candidates with
+    | [] => minScale
+    | first :: rest =>
+      (rest.foldl (fun best cur => if cur.2 < best.2 then cur else best) first).1
+
+/-- 옵티마이저 스텝당 양자화 스케일의 ±10% 상대 변화율 클램핑 및 최소 1e-7 하한 강제 (D-010). -/
+def clampRelativeScaleUpdate
+    (prevScale updatedScale : Float)
+    (maxRelDelta : Float := 0.10)
+    (minScale : Float := quantScaleFloor) : Float :=
+  let safePrev := if prevScale < minScale then minScale else prevScale
+  let rawLower := (1.0 - maxRelDelta) * safePrev
+  let lower := if rawLower < minScale then minScale else rawLower
+  let rawUpper := (1.0 + maxRelDelta) * safePrev
+  let upper := if rawUpper < lower then lower else rawUpper
+  if updatedScale < lower then lower
+  else if upper < updatedScale then upper
+  else updatedScale
+
+/-- 고정소수점 정수 단위에서 ±10% (90%~110%) 상대 변화율 및 최소 하한(minFloor)을 강제하는 스케일 클램핑 (D-010). -/
+def clampScaleInt (prevScale updatedScale minFloor : Int) : Int :=
+  let lowerRel := (9 * prevScale + 9) / 10
+  let lower := if lowerRel < minFloor then minFloor else lowerRel
+  let upper := (11 * prevScale) / 10
+  clipInt updatedScale lower upper
+
+/-- 이전 스케일이 최소 하한 이상(0 ≤ minFloor ≤ prevScale)이면 클램핑된 스케일은 항상
+    최소 하한(minFloor ≤ c)과 ±10% 상대 경계(9 * prev ≤ 10 * c ≤ 11 * prev)를 동시에 만족한다 (D-010). -/
+theorem clamp_scale_within_relative_bounds
+    (prevScale updatedScale minFloor : Int)
+    (hFloorNonNeg : 0 ≤ minFloor)
+    (hPrevGeFloor : minFloor ≤ prevScale) :
+    let c := clampScaleInt prevScale updatedScale minFloor
+    minFloor ≤ c ∧ 9 * prevScale ≤ 10 * c ∧ 10 * c ≤ 11 * prevScale := by
+  dsimp only [clampScaleInt]
+  have hLowerRelLePrev : (9 * prevScale + 9) / 10 ≤ prevScale := by omega
+  have hPrevLeUpper : prevScale ≤ (11 * prevScale) / 10 := by omega
+  have hBound :
+      (if (9 * prevScale + 9) / 10 < minFloor then minFloor else (9 * prevScale + 9) / 10) ≤
+        (11 * prevScale) / 10 := by
+    split <;> omega
+  have hFloorLeLower :
+      minFloor ≤
+        (if (9 * prevScale + 9) / 10 < minFloor then minFloor else (9 * prevScale + 9) / 10) := by
+    split <;> omega
+  have hRelLeLower :
+      9 * prevScale ≤
+        10 * (if (9 * prevScale + 9) / 10 < minFloor then minFloor else (9 * prevScale + 9) / 10) := by
+    split <;> omega
+  have ⟨hGeLower, hLeUpper⟩ :=
+    clipInt_in_bounds
+      updatedScale
+      (if (9 * prevScale + 9) / 10 < minFloor then minFloor else (9 * prevScale + 9) / 10)
+      ((11 * prevScale) / 10)
+      hBound
+  omega
+
 end DqEmbedder

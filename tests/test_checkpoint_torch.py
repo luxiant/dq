@@ -1,4 +1,4 @@
-"""원자적 체크포인트 저장·실패 보존·RNG/스텝 재개 정합성 및 `FP32MasterState` 병합 타입 강제 테스트."""
+"""원자적 체크포인트 저장·재개 정합성, `FP32MasterState` 병합 가드 및 MSE 스케일 재보정 테스트."""
 
 from __future__ import annotations
 
@@ -14,11 +14,12 @@ from dq_embedder.checkpoint import (
     apply_master_state_to_training,
     build_master_state_from_training,
     load_checkpoint_for_resume,
+    merge_and_recalibrate_master_states,
     merge_master_states,
     save_checkpoint_atomic,
 )
 from dq_embedder.cursor import StreamCursor
-from dq_embedder.quant import QuantizedLinear
+from dq_embedder.quant import QuantizedLinear, fake_quantize_kquant_groups
 
 
 def _build_toy_training_stack(
@@ -64,7 +65,6 @@ def test_reproduce_next_step_after_atomic_checkpoint_resume(tmp_path: Path) -> N
     ckpt_path = tmp_path / "latest.pt"
     save_checkpoint_atomic(state_step2, ckpt_path)
 
-    # 저장 중 예외 주입 시 직전 step 2 체크포인트 무손상 검증
     corrupted_candidate = FP32MasterState(
         master_weights={k: torch.zeros_like(v) for k, v in state_step2.master_weights.items()},
         quant_scales={k: torch.ones_like(v) for k, v in state_step2.quant_scales.items()},
@@ -80,13 +80,11 @@ def test_reproduce_next_step_after_atomic_checkpoint_resume(tmp_path: Path) -> N
             before_replace_hook=lambda _p: (_ for _ in ()).throw(RuntimeError("disk full")),
         )
 
-    # 원본 스택에서 연속으로 실행한 step 3 결과 기록
     expected_step3_loss = _run_one_toy_step(model_ref, opt_ref, sched_ref)
     expected_weight_after_step3 = model_ref.weight.detach().clone()
     assert model_ref.group_scales is not None
     expected_scales_after_step3 = model_ref.group_scales.detach().clone()
 
-    # 완전히 다른 초기 시드의 새 모델에 step 2 체크포인트를 복원한 뒤 step 3 재현성 검증
     model_resumed, opt_resumed, sched_resumed = _build_toy_training_stack(seed=77)
     loaded_state = load_checkpoint_for_resume(ckpt_path)
     restored_cursor = apply_master_state_to_training(
@@ -104,7 +102,49 @@ def test_reproduce_next_step_after_atomic_checkpoint_resume(tmp_path: Path) -> N
     assert torch.allclose(model_resumed.group_scales, expected_scales_after_step3, atol=1.0e-6)
 
 
-def test_reject_quantized_export_state_in_merge() -> None:
+def test_recalibrate_merged_master_scales_reduces_quantization_mse() -> None:
+    torch.manual_seed(99)
+    base_w = torch.randn(8, 256, dtype=torch.float32) * 0.45
+    state_a = FP32MasterState(
+        master_weights={"proj.weight": base_w},
+        quant_scales={"proj.group_scales": torch.full((8, 8), 0.25, dtype=torch.float32)},
+        optimizer_state={},
+        scheduler_state={},
+        rng_state={},
+        cursor=StreamCursor(step=100, epoch=1, shard_id=2, record_offset=32),
+    )
+    state_b = FP32MasterState(
+        master_weights={"proj.weight": -0.6 * base_w},
+        quant_scales={"proj.group_scales": torch.full((8, 8), 0.21, dtype=torch.float32)},
+        optimizer_state={},
+        scheduler_state={},
+        rng_state={},
+        cursor=StreamCursor(step=200, epoch=2, shard_id=5, record_offset=96),
+    )
+
+    raw_merged = merge_master_states(state_a, state_b, alpha=0.5)
+    recal_merged = merge_and_recalibrate_master_states(
+        state_a,
+        state_b,
+        alpha=0.5,
+        schemes={"proj.weight": "Q4_K"},
+    )
+    assert torch.equal(raw_merged.master_weights["proj.weight"], recal_merged.master_weights["proj.weight"])
+    assert recal_merged.cursor == StreamCursor(step=200, epoch=2, shard_id=5, record_offset=96)
+
+    merged_w = recal_merged.master_weights["proj.weight"]
+    mse_before = (
+        fake_quantize_kquant_groups(merged_w, raw_merged.quant_scales["proj.group_scales"], "Q4_K")
+        - merged_w
+    ).pow(2).mean()
+    mse_after = (
+        fake_quantize_kquant_groups(merged_w, recal_merged.quant_scales["proj.group_scales"], "Q4_K")
+        - merged_w
+    ).pow(2).mean()
+    assert float(mse_after.item()) < float(mse_before.item())
+
+
+def test_reject_quantized_export_state_in_merge_and_recalibration() -> None:
     valid_master = FP32MasterState(
         master_weights={"linear.weight": torch.ones(4, 256, dtype=torch.float32)},
         quant_scales={"linear.group_scales": torch.full((4, 8), 0.05, dtype=torch.float32)},
@@ -124,6 +164,8 @@ def test_reject_quantized_export_state_in_merge() -> None:
         merge_master_states(valid_master, quantized_export)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="FP32MasterState"):
         merge_master_states(quantized_export, valid_master)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="FP32MasterState"):
+        merge_and_recalibrate_master_states(valid_master, quantized_export)  # type: ignore[arg-type]
 
 
 def test_reject_quantized_export_state_in_save(tmp_path: Path) -> None:

@@ -19,11 +19,22 @@ from typing import Any
 import torch
 from torch import nn
 
-from dq_embedder.config import VALID_QUANT_SCHEMES
+from dq_embedder.config import (
+    SUBBLOCK_SIZE_DEFAULT,
+    SUPERBLOCK_SIZE_DEFAULT,
+    VALID_QUANT_SCHEMES,
+)
 from dq_embedder.cursor import (
     StreamCursor,
     parse_cursor_from_dict,
     serialize_cursor_to_dict,
+)
+from dq_embedder.quant import (
+    MSE_GRID_POINTS_DEFAULT,
+    MSE_MAX_RATIO_DEFAULT,
+    MSE_MIN_RATIO_DEFAULT,
+    QUANT_SCALE_MIN,
+    compute_mse_optimal_block_scales,
 )
 
 
@@ -299,4 +310,90 @@ def merge_master_states(
         scheduler_state={},
         rng_state=copy.deepcopy(dict(state_a.rng_state)),
         cursor=selected_cursor,
+    )
+
+
+def _infer_weight_key_for_scale_key(scale_key: str) -> str:
+    if scale_key in {"group_scales", "quant_scale"}:
+        return "weight"
+    if scale_key.endswith(".group_scales"):
+        return f"{scale_key[:-len('.group_scales')]}.weight"
+    if scale_key.endswith(".quant_scale"):
+        return f"{scale_key[:-len('.quant_scale')]}.weight"
+    raise KeyError(
+        f"Cannot infer master weight key for quantization scale parameter {scale_key!r}"
+    )
+
+
+def merge_and_recalibrate_master_states(
+    state_a: FP32MasterState,
+    state_b: FP32MasterState,
+    *,
+    alpha: float = 0.5,
+    schemes: Mapping[str, str] | str = "Q4_K",
+    subblock_size: int = SUBBLOCK_SIZE_DEFAULT,
+    superblock_size: int = SUPERBLOCK_SIZE_DEFAULT,
+    num_grid_points: int = MSE_GRID_POINTS_DEFAULT,
+    min_ratio: float = MSE_MIN_RATIO_DEFAULT,
+    max_ratio: float = MSE_MAX_RATIO_DEFAULT,
+    min_scale: float = QUANT_SCALE_MIN,
+) -> FP32MasterState:
+    """`Checkpoint.lean`의 `mergeAndRecalibrateMasterStates`와 동일하게 `FP32MasterState` 병합 후
+    `G=32` MSE-Optimal 스케일 재보정을 수행한다 (`D-006`, `D-010`).
+    """
+    merged = merge_master_states(state_a, state_b, alpha=alpha)
+
+    recalibrated_scales: dict[str, torch.Tensor] = {}
+    for scale_key, old_scale in merged.quant_scales.items():
+        weight_key = _infer_weight_key_for_scale_key(scale_key)
+        if weight_key not in merged.master_weights:
+            raise KeyError(
+                f"Missing paired master weight {weight_key!r} for scale {scale_key!r} during recalibration"
+            )
+
+        if isinstance(schemes, str):
+            resolved_scheme = schemes
+        elif isinstance(schemes, Mapping):
+            if scale_key in schemes:
+                resolved_scheme = schemes[scale_key]
+            elif weight_key in schemes:
+                resolved_scheme = schemes[weight_key]
+            else:
+                raise KeyError(
+                    f"Missing quantization scheme mapping for {scale_key!r} / {weight_key!r}"
+                )
+        else:
+            raise TypeError(
+                f"schemes must be a scheme string or Mapping[str, str], got {type(schemes).__name__}"
+            )
+
+        if resolved_scheme not in VALID_QUANT_SCHEMES or resolved_scheme == "FP32":
+            raise ValueError(
+                f"Recalibration requires a low-bit scheme ('Q4_K', 'Q3_K', 'Q2_K'), got {resolved_scheme!r}"
+            )
+
+        recalibrated = compute_mse_optimal_block_scales(
+            merged.master_weights[weight_key],
+            resolved_scheme,
+            subblock_size=subblock_size,
+            superblock_size=superblock_size,
+            num_grid_points=num_grid_points,
+            min_ratio=min_ratio,
+            max_ratio=max_ratio,
+            min_scale=min_scale,
+        )
+        if recalibrated.shape != old_scale.shape:
+            raise ValueError(
+                f"Recalibrated scale shape {tuple(recalibrated.shape)} != expected {tuple(old_scale.shape)} "
+                f"for {scale_key!r}"
+            )
+        recalibrated_scales[scale_key] = recalibrated
+
+    return FP32MasterState(
+        master_weights=merged.master_weights,
+        quant_scales=recalibrated_scales,
+        optimizer_state=merged.optimizer_state,
+        scheduler_state=merged.scheduler_state,
+        rng_state=merged.rng_state,
+        cursor=merged.cursor,
     )

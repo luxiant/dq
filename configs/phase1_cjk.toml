@@ -1,4 +1,4 @@
-# DQ-embedder Phase 1 CJK(ko/ja/zh) 시범 파이프라인 설정 파일 (D-001 ~ D-009)
+# DQ-embedder Phase 1 CJK(ko/ja/zh) 시범 파이프라인 설정 파일 (D-001 ~ D-010)
 
 [model]
 student_name = "Alibaba-NLP/gte-multilingual-base"
@@ -8,6 +8,7 @@ num_layers = 12
 hidden_dim = 768
 ffn_dim = 3072
 pooling_mode = "cls"
+tokenizer_padding_side = "right"
 
 [quantization]
 subblock_size = 32
@@ -18,25 +19,33 @@ early_linear_scheme = "Q4_K"
 attention_scheme = "Q4_K"
 late_ffn_scheme = "Q3_K"
 norm_scheme = "FP32"
-initial_lsq_step = 0.05
-initial_seq_alpha = 0.5
+mse_init_grid_points = 61
+mse_init_min_ratio = 0.45
+mse_init_max_ratio = 1.15
+scale_max_rel_step = 0.10
+min_quant_scale = 1.0e-7
 
 [loss]
 teacher_qwen_weight = 0.5
 teacher_bge_weight = 0.5
-minmax_eps = 1.0e-12
+zscore_eps = 1.0e-12
 tau_kd = 0.05
-tau_student = 0.05
+tau_nce = 0.05
 false_negative_margin = 0.1
-weight_sd_kl = 1.0
-weight_masked_infonce = 1.0
-weight_gor = 0.1
+weight_sd_kl = 0.6
+weight_mp_nce = 0.4
+weight_quarto = 1.0
+lambda_ad = 0.1
+quarto_ref_length = 64.0
+quarto_min_weight = 0.25
+quarto_max_weight = 4.0
+self_teacher_layer_index = 9
 
 [data]
 dataset_name = "miracl"
 languages = ["ko", "ja", "zh"]
 multinomial_alpha = 0.5
-batch_size = 16
+batch_size = 32
 top_k_candidates = 16
 num_shards = 16
 shard_max_records = 1024
@@ -45,13 +54,31 @@ max_corrupt_row_ratio = 0.01
 
 [training]
 seed = 42
-learning_rate_stage1 = 5.0e-5
-learning_rate_stage2 = 1.0e-5
-weight_decay_stage1 = 0.1
-weight_decay_stage2 = 0.0
+epochs = 3
+micro_batch_size = 4
+effective_batch_size = 32
+warmup_ratio = 0.10
+lr_linear = 1.5e-5
+lr_embedding = 1.0e-5
+lr_quant_scale = 1.5e-5
+lr_norm_bias = 1.5e-5
+wd_linear = 0.01
+wd_embedding = 0.0
+wd_quant_scale = 0.0
+wd_norm_bias = 0.0
+grad_scaler_init_scale = 8192.0
+grad_scaler_growth_interval = 2000
+use_gradient_checkpointing = true
+gradient_checkpointing_use_reentrant = false
 max_grad_norm = 1.0
-dry_run_steps = 5
-checkpoint_interval_steps = 500
+dry_run_steps = 10
+checkpoint_interval_steps = 200
+save_every_steps = 100
+merge_last_k_epochs = 2
+eval_batch_size = 32
+dryrun_eval_queries = 100
+bootstrap_resamples = 1000
+student_max_seq_length = 512
 
 [paths]
 prepared_dir = "/content/drive/MyDrive/analytics/dq/data/miracl_prep"
@@ -81,6 +108,9 @@ should_keep_fp32_master_and_hps = true
 bge_m3_dense_weight = 0.4
 bge_m3_sparse_weight = 0.2
 bge_m3_colbert_weight = 0.4
+student_attn_implementation = "sdpa"
+phase1c_dryrun_report_filename = "phase1c_dryrun_report.json"
+full_corpus_top_k = 100
 
 [teacher_extract]
 extract_split = "train"

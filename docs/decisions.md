@@ -1,6 +1,6 @@
 # DQ-embedder 설계 정본 (Architecture & Design Decisions)
 
-이 문서는 `DQ-embedder` 프로젝트의 확정 설계 결정(`D-001` ~ `D-009`)과 단계별 검증 실측 기록을 관리하는 단일 정본(Single Source of Truth)이다.
+이 문서는 `DQ-embedder` 프로젝트의 확정 설계 결정(`D-001` ~ `D-010`)과 단계별 검증 실측 기록을 관리하는 단일 정본(Single Source of Truth)이다.
 모든 `.agents/rules/` 규율 문서, `formal/` 순수 Lean 4 명세 및 `dq_oracle` JSON Reference Oracle, 그리고 후속 Python 구현은 본 문서를 기준으로 동기화한다.
 
 ---
@@ -39,6 +39,7 @@
   - 후반부 레이어(`3~11층`) FFN 투영: `Q3_K` (LSQ) (`Q2_K`(SEQ)는 공격적 압축 실험 스킴으로 명세하되 기본 프로필은 `Q3_K` 고정)
   - 모든 정규화 레이어(`LayerNorm` / `RMSNorm`): **항상 `FP32`**
 - **역전파 기울기 추정(STE):** 표준 LSQ / SEQ Straight-Through Estimator를 사용한다. 입력이 클리핑 구간(`[qMin * step, qMax * step]` 또는 `[-alpha, +alpha]`) 내부에 있을 때만 기울기 마스크(`steMask = true`)를 통과시키고 구간 밖에서는 차단한다. 반올림 규약은 IEEE-754 / PyTorch `torch.round`와 동일한 `roundHalfToEven`으로 통일한다.
+- **`D-010` 갱신 연결 (초기화 및 스케일 업데이트 안정화):** Phase 1-C(`D-010`)부터는 `G = 32` 블록 스케일 초기화에서 고전 LSQ Absmean 초기화를 폐기하고 **`[0.45, 1.15] × s_minmax` 61점 격자 탐색 기반 MSE-Optimal 초기화**(최소 하한 `1e-7` 보장)를 적용하며, 옵티마이저 스텝마다 스케일 파라미터에 **`±10%` 상대 변화율 클램핑** 및 **`s >= 1e-7`** 하한을 강제한다.
 
 ---
 
@@ -56,7 +57,11 @@
   1. **`SD-KL` (`tau_kd = 0.05`):** 통합 교사 점수 분포 $P_T = \mathrm{softmax}(s^{(T)} / \tau_{\mathrm{kd}})$와 학생 점수 분포 $P_S = \mathrm{softmax}(s^{(S)} / \tau_{\mathrm{kd}})$ 사이의 KL 발산 $L_{\mathrm{SD\text{-}KL}} = \sum_k P_T(k)(\log P_T(k) - \log P_S(k))$ (수치 안정성을 위해 max-shift `logSumExp` 사용).
   2. **`Masked InfoNCE` (`tau_s = 0.05`):** 거짓 음성으로 마스킹되지 않은 활성 후보 집합 $\mathcal{A} = \{k \mid \neg \mathrm{mask}[k]\}$에 대해 $L_{\mathrm{MaskedInfoNCE}} = -\left((s^{(S)}_{\mathrm{pos}} / \tau_s) - \log \sum_{k \in \mathcal{A}} \exp(s^{(S)}_k / \tau_s)\right)$.
   3. **`GOR` (Global Orthogonal Regularization):** 배치 내 정규화 임베딩 간 코사인 유사도 행렬에서 **대각 원소(`i == j`)를 엄격히 제외**(`gor_excludes_diagonal`)한 비대각 쌍 집합 $P = \{(i, j) \mid i \neq j\}$의 제곱 유사도 평균 $L_{\mathrm{GOR}} = \frac{1}{|P|} \sum_{(i, j) \in P} s_{ij}^2$ ($|P| = 0$, 즉 단일 샘플 이하일 때는 `0.0`).
-  4. **총 증류 손실 결합:** $L_{\mathrm{total}} = w_{\mathrm{sd\_kl}} L_{\mathrm{SD\text{-}KL}} + w_{\mathrm{infonce}} L_{\mathrm{MaskedInfoNCE}} + w_{\mathrm{gor}} L_{\mathrm{GOR}}$로 결합하며, 기본 가중치는 **`w_sd_kl = 1.0`, `w_infonce = 1.0`, `w_gor = 0.1`**로 고정한다(`formal/DqEmbedder/Loss.lean`, `formal/Main.lean` 정본 기준).
+  4. **총 증류 손실 결합:** $L_{\mathrm{total}} = w_{\mathrm{sd\_kl}} L_{\mathrm{SD\text{-}KL}} + w_{\mathrm{infonce}} L_{\mathrm{MaskedInfoNCE}} + w_{\mathrm{gor}} L_{\mathrm{GOR}}$로 결합하며, 기본 가중치는 **`w_sd_kl = 1.0`, `w_infonce = 1.0`, `w_gor = 0.1`**로 고정한다(`formal/DqEmbedder/Loss.lean`, `formal/Main.lean` Phase 0 초기 기준).
+- **`D-010` 갱신 연결 (Phase 1-C 검증 레시피 전환):** FP32 HPS 경계와 온도(`τ_KD = τ_NCE = 0.05`)는 그대로 유지하되, Phase 1-C(`D-010`)부터는 아래 항목으로 갱신·대체한다.
+  1. **교사 점수 결합:** 평탄 쿼리 잡음 증폭과 쿼리 간 마진 왜곡을 유발하는 쿼리별 Min-Max `[0, 1]` 정규화를 **폐기**하고, 48개 샤드 전역 통계 $(\mu_Q, \sigma_Q)$·$(\mu_B, \sigma_B)$ 기반 **코퍼스 단위 Z-점수 정렬**(`alignTeacherScoresZScore`)로 전환한다.
+  2. **대조 및 확산 정규화:** 단일 정답 `Masked InfoNCE`를 알려진 정답 집합 $P^+$ 전체를 분자에 합산하고 분모 네거티브에서 제외하는 **다중 정답 `MP-NCE`**(`positives_never_masked`)로 확장하며, 단일 축 `GOR`를 쿼리 길이 적응 가중치 기반 **양측 확산 정규화 `QUARTO`**로 확장한다.
+  3. **4항 결합 증류 손실 및 단일 레이어 자기 교사 예외:** Phase 0에서 제외했던 전체 레이어 `Self-KD` 대신, 2단계 QAT에서 **동결 FP16 자기 교사 단일 후반 레이어(`layer 9`, `detach()` 필수) 어텐션 관계 KL (`L_AD`)**만 선택적으로 추가해 **4항 결합 손실(`w_sd = 0.6`, `w_nce = 0.4`, `w_quarto = 1.0`, `w_ad`)**을 정본으로 사용한다(T4 VRAM 부족 시 `w_ad = 0.0` 폴백 허용).
 
 ---
 
@@ -89,6 +94,7 @@
 - **병합 타입 분리 강제:**
   - 학습용 `FP32MasterState`와 양자화 내보내기용 `QuantizedExportState`를 별도 타입으로 엄격히 분리한다.
   - 체크포인트 병합(`mergeMasterStates`)은 오직 **`FP32MasterState` 타입 간에만 허용**하며 저비트 양자화 상태 병합을 원천 차단한다.
+- **`D-010` 갱신 연결 (병합 후 MSE 스케일 재보정):** Phase 1-C(`D-010`)에서는 `FP32MasterState` 가중치 평균 병합 직후 병합된 FP32 마스터 가중치 분포에 맞춰 `G = 32` 블록별 **MSE-Optimal 스케일 재보정**(`recalibrateMergedMasterScales` / `merge_and_recalibrate_master_states`)을 수행해 선형 평균된 스케일의 격자 불일치 오차를 제거한다.
 
 ---
 
@@ -120,6 +126,45 @@
 
 ---
 
+## D-010: Phase 1-C 검증 레시피 정본 (코퍼스 Z-정렬 · 4항 손실 · MSE 초기화 · 4그룹 최적화 · T4 안전장치)
+
+Phase 1-C 학생 혼합 K-Quant QAT 학습 및 평가는 `D-003`·`D-004`·`D-006`을 아래 검증 레시피로 갱신·확장한 단일 정본을 따른다.
+
+- **코퍼스 단위 Z-점수 교사 정렬 (`alignTeacherScoresZScore`):**
+  - 쿼리별 Min-Max `[0, 1]` 정규화를 폐기하고, 48개 추출 샤드를 스트리밍(Welford / 1-pass 통계, 전체 리스트 적재 금지)으로 순회해 얻은 전역 평균·표준편차 $(\mu_Q, \sigma_Q)$, $(\mu_B, \sigma_B)$를 사용해 `BGE-M3` 점수를 `Qwen3-Embedding-4B` 점수 분포에 정렬한다:
+    $$t_i = w_Q s_{Q,i} + w_B \left(\mu_Q + \frac{\sigma_Q}{\sigma_B}(s_{B,i} - \mu_B)\right)$$
+  - 기본 결합 가중치는 **`w_Q = 0.5`, `w_B = 0.5`**이며, 퇴화 조건 **`sigma_B <= 1e-12`**에서는 Z-스케일 비율 항(`(sigma_Q / sigma_B) * (s_B - mu_B)`)을 **`0.0`**으로 처리해 `0/0` `NaN`을 원천 차단한다.
+- **4항 결합 증류 손실 (`τ_KD = τ_NCE = 0.05`, FP32 HPS 강제):**
+  1. **`SD-KL` (`w_sd = 0.6`):** 코퍼스 Z-정렬된 통합 교사 점수 분포와 학생 유사도 점수 분포 간 KL 발산(`tau_kd = 0.05`).
+  2. **다중 정답 InfoNCE `MP-NCE` (`w_nce = 0.4`, `tau_nce = 0.05`):**
+     - 질의의 알려진 정답 인덱스 집합 $P^+$ 전체를 분자에 합산($\sum_{p \in P^+} \exp(s_p / \tau_{\mathrm{NCE}})$)하고 분모의 네거티브 집합에서는 $P^+$를 제외한다.
+     - 거짓 음성 마스킹(`falseNegativeMaskMultiPos`)은 비정답 후보($k \notin P^+$) 중 **`t_aligned(k) > max_{p ∈ P+} t_aligned(p) + 0.1`**인 후보만 마스킹(`true`)하며, $P^+$에 속한 모든 다중 정답 형제 인덱스는 절대 마스킹하지 않는다(`positives_never_masked`).
+     - 활성 네거티브 집합 $\mathcal{N}_{\mathrm{active}} = \{k \notin P^+ \mid \neg \mathrm{mask}[k]\}$에 대해 $L_{\mathrm{MP\text{-}NCE}} = -\log \frac{\sum_{p \in P^+} \exp(s_p / \tau_{\mathrm{NCE}})}{\sum_{p \in P^+} \exp(s_p / \tau_{\mathrm{NCE}}) + \sum_{n \in \mathcal{N}_{\mathrm{active}}} \exp(s_n / \tau_{\mathrm{NCE}})}$로 계산한다.
+  3. **양측 확산 정규화 `QUARTO` (`w_quarto = 1.0`):**
+     - 쿼리 토큰 길이 $l_i$에 대한 길이 적응 가중치 $w_i = \mathrm{clamp}\!\left(\frac{\log_{10}(r)}{\log_{10}(\max(l_i, 2))},\, 0.25,\, 4.0\right)$ (`r = 64.0`)의 배치 평균 $\bar{w}$를 구한다.
+     - 대각 원소(`i == j`)를 엄격히 배제한(`gor_excludes_diagonal`) 배치 내 쿼리 유사도 행렬 $S_Q$와 대표 정답 문서 유사도 행렬 $S_{D^+}$ 양측 비대각 제곱 코사인 평균에 $\bar{w}$를 적용한다: $L_{\mathrm{QUARTO}} = \bar{w} \cdot \frac{1}{2}\left(L_{\mathrm{GOR}}(S_Q) + L_{\mathrm{GOR}}(S_{D^+})\right)$.
+  4. **단일 후반 레이어 어텐션 관계 KL `L_AD` (`w_ad = λ_a`):**
+     - 12층 `gte-multilingual-base` 기준 **0-indexed `layer 9`** 단일 후반 레이어에서 **동결 FP16 자기 교사** 어텐션 확률 분포(`detach()` 필수)와 학생 어텐션 확률 분포 간 KL 발산을 **FP32 HPS**에서 계산한다(디스크에 원시 어텐션 맵 저장 금지는 `D-005` 그대로 유지).
+     - 가중치 `λ_a`는 10스텝 드라이런에서 `L_AD` 그래디언트 노름이 `L_SD` 그래디언트 노름의 **10~20% 대역**이 되도록 보정하며, Colab T4 VRAM 여유가 부족할 경우 **`w_ad = 0.0`** 폴백을 허용한다.
+  5. **총 손실 결합:** $L_{\mathrm{total}} = 0.6 L_{\mathrm{SD\text{-}KL}} + 0.4 L_{\mathrm{MP\text{-}NCE}} + 1.0 L_{\mathrm{QUARTO}} + w_{\mathrm{ad}} L_{\mathrm{AD}}$.
+- **초기화 · 4그룹 최적화 · 배치 스케줄:**
+  - **`G = 32` 블록별 MSE-Optimal 초기화 (`selectMseOptimalScale`):** 고전 LSQ Absmean 초기화를 폐기하고, 각 32원소 서브블록의 `s_minmax`(`Q4_K`: `max|w| / 7`, `Q3_K`: `max|w| / 3`, `Q2_K`: `max|w|`) 기준 **`[0.45, 1.15] × s_minmax` 61점 균등 격자 탐색**으로 재구성 MSE를 최소화하는 초기 스케일을 선택한다(최소 `1e-7` 보장).
+  - **4그룹 `FP32 AdamW` 정책 (`paramGroupPolicy`):**
+    1. Transformer 선형 가중치(`transformerLinear`): `lr = 1.5e-5`, **`weight_decay = 0.01`** (`100 bps`)
+    2. 어휘·위치 임베딩(`wordEmbedding`): `lr = 1.0e-5`, **`weight_decay = 0.0`** (`0 bps`, 희소 토큰 비활성 행 영점 붕괴 방지)
+    3. 양자화 그룹 스케일(`quantScale`): `lr = 1.5e-5`, **`weight_decay = 0.0`** (`0 bps`) + 옵티마이저 스텝당 **`±10%` 상대 클램핑**(`clampRelativeScaleUpdate`) 및 **`s >= 1e-7`** 하한 강제
+    4. 정규화 레이어 및 모든 바이어스(`normAndBias`): `lr = 1.5e-5`, **`weight_decay = 0.0`** (`0 bps`)
+  - **학습 스케줄 및 `GradCache`:** Cosine 감쇠 + 전체 스텝의 **5~10% 선형 웜업**, 총 **3에폭**; `GradCache` 마이크로배치 `q = 4` × `8` 청크 = **유효 배치 크기 `32`**(단일 언어 배치, 다항 샘플링 `α = 0.5`).
+- **T4 FP16 수치·메모리 안전장치:**
+  - `GradScaler(init_scale=8192.0, growth_interval=2000)`를 사용하며, 매 업데이트마다 `scaler.unscale_(optimizer)` → `clip_grad_norm_(1.0)` → `scaler.step(optimizer)` → `scaler.update()` 순서를 엄수한다.
+  - 오버플로우로 옵티마이저 스텝이 스킵되어 **`scale_after < scale_before`**가 된 경우 해당 스텝에서는 학습률 스케줄러를 절대 전진시키지 않고 동결한다(`skipped_step_freezes_scheduler`).
+  - 메모리 절감을 위해 `gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})`를 활성화하고, 학생 토크나이저는 반드시 **`padding_side = "right"`** + 위치 `0` **`[CLS]` 풀링**을 강제한다.
+- **체크포인트 병합 재보정 및 평가 규약:**
+  - **`FP32MasterState` 병합 + MSE 재보정:** 체크포인트 병합은 `FP32MasterState` 평균 병합 직후 병합된 FP32 마스터 가중치에 대해 `G = 32` **MSE-Optimal 스케일 재보정**(`recalibrateMergedMasterScales`)을 필수 적용한다.
+  - **평가기:** FP32 HPS 고정 배치 추론으로 `dev_{ko,ja,zh}` Judged-Pool 지표를 주기 측정하고, 최종 Go/No-Go 게이트는 `ko` Full-Corpus 검색 평가로 판정한다.
+
+---
+
 ## 검증 실측 기록 (Verification Records)
 
 ### Phase 0 CPU 전체 단위·차분 검증 실측 결과
@@ -134,3 +179,18 @@
   - **Train:** 총 **5,657질의** (`ko 868`, `ja 3,477`, `zh 1,312`)
   - **Dev:** 총 **1,466질의** (`ko 213`, `ja 860`, `zh 393`)
   - **무결성 및 용량:** 전 언어·스플릿 `missing_doc_count = 0`, 정규화 JSONL 총 용량 **`55.411 MB`**
+
+### Phase 1-B Colab T4 오프라인 2교사 전체 추출 실측 결과
+
+- **실행 환경 및 조건:** Google Colab `Tesla T4` (`14.56 GB` VRAM), `torch 2.14.1+cu130`, `transformers 5.24.1`, `safetensors 0.8.0`, `amp_dtype = fp16`, `max_seq_length = 512`, `bge_batch_size = 16`, `qwen_batch_size = 8`
+- **CPU 회귀 테스트:** `pytest -v -m "not gpu and not external"` → **`55 passed in 23.66s`**
+- **100질의 드라이런 실측:**
+  - Pass 1 (`BAAI/bge-m3` 단독): 피크 VRAM **`1,390.18 MB`** / 소요 시간 **`74.74s`**
+  - Pass 2 (`Qwen/Qwen3-Embedding-4B` 단독): 피크 VRAM **`9,215.79 MB`** / 소요 시간 **`317.99s`** (VRAM 여유율 **`38.20%`**, `NaN`/`Inf` **`0`건**)
+- **5,657질의 전체 추출 실측 (`ko 868`, `ja 3,477`, `zh 1,312`, 총 `59,947` 패시지, `48`개 샤드, 총 `297.07 MB`):**
+  - Pass 1 (`BAAI/bge-m3` 단독): **`1,016.21s`**, 피크 VRAM **`1,417.73 MB`**
+  - Pass 2 (`Qwen/Qwen3-Embedding-4B` 단독): **`10,835.13s`**, 피크 VRAM **`9,224.79 MB`** (VRAM 여유율 **`38.14%`**)
+  - 총 소요 시간 및 무결성: **`197.52`분**, `has_zero_non_finite = true`
+- **영구 산출물 경로:**
+  - 매니페스트: `/content/drive/MyDrive/analytics/dq/shards/extract_manifest.json`
+  - 실측 리포트: `/content/drive/MyDrive/analytics/dq/logs/phase1b_full_extract_report.json`
