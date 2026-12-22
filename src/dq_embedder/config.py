@@ -1,4 +1,4 @@
-"""TOML 기반 Phase 0 설정 로더 및 도메인 불변식 검증기 (표준 라이브러리 전용).
+"""TOML 기반 Phase 0 / Phase 1 설정 로더 및 도메인 불변식 검증기 (표준 라이브러리 전용).
 
 `dict.get(key, DEFAULT)`로 누락·오타 설정 키를 조용히 덮으면 장시간 GPU 학습 후반까지
 잘못된 하이퍼파라미터가 숨어들기 때문에, 모든 섹션과 키는 정확한 스키마 일치 여부를
@@ -17,7 +17,24 @@ SUPERBLOCK_SIZE_DEFAULT: int = 256
 TOP_K_CANDIDATES_MAX: int = 16
 
 ALLOWED_DATASETS: frozenset[str] = frozenset({"miracl"})
+ALLOWED_MIRACL_SPLITS: frozenset[str] = frozenset({"train", "dev", "test-a", "test-b"})
 VALID_QUANT_SCHEMES: frozenset[str] = frozenset({"FP32", "Q4_K", "Q3_K", "Q2_K"})
+VALID_AMP_DTYPES: frozenset[str] = frozenset({"fp16", "bf16", "fp32"})
+
+_PHASE0_TOP_SECTIONS: frozenset[str] = frozenset({
+    "model",
+    "quantization",
+    "loss",
+    "data",
+    "training",
+    "paths",
+})
+_PHASE1_EXTRA_SECTIONS: frozenset[str] = frozenset({
+    "storage",
+    "miracl_prep",
+    "runtime",
+})
+_PHASE1_TOP_SECTIONS: frozenset[str] = _PHASE0_TOP_SECTIONS | _PHASE1_EXTRA_SECTIONS
 
 
 def is_allowed_dataset(dataset_name: str) -> bool:
@@ -99,6 +116,13 @@ def _require_float(section: Mapping[str, object], key: str, section_label: str) 
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{section_label}.{key} must be a float, got {value!r}")
     return float(value)
+
+
+def _require_bool(section: Mapping[str, object], key: str, section_label: str) -> bool:
+    value = section[key]
+    if not isinstance(value, bool):
+        raise ValueError(f"{section_label}.{key} must be a boolean, got {value!r}")
+    return value
 
 
 def _require_str_tuple(
@@ -189,6 +213,35 @@ class PathsConfig:
 
 
 @dataclass(frozen=True)
+class StorageConfig:
+    drive_root: str
+    logs_dir: str
+    manifest_filename: str
+
+
+@dataclass(frozen=True)
+class MiraclPrepConfig:
+    queries_repo_id: str
+    corpus_repo_id: str
+    splits: tuple[str, ...]
+    download_max_retries: int
+    retry_initial_backoff_sec: float
+    max_missing_doc_ratio: float
+    cleanup_raw_corpus_after_filter: bool
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    amp_dtype: str
+    prefer_gpu: str
+    fallback_gpu: str
+    should_keep_fp32_master_and_hps: bool
+    bge_m3_dense_weight: float
+    bge_m3_sparse_weight: float
+    bge_m3_colbert_weight: float
+
+
+@dataclass(frozen=True)
 class Phase0Config:
     model: ModelConfig
     quantization: QuantizationConfig
@@ -196,6 +249,13 @@ class Phase0Config:
     data: DataConfig
     training: TrainingConfig
     paths: PathsConfig
+
+
+@dataclass(frozen=True)
+class Phase1Config(Phase0Config):
+    storage: StorageConfig
+    miracl_prep: MiraclPrepConfig
+    runtime: RuntimeConfig
 
 
 def _parse_model_section(raw_section: Mapping[str, object]) -> ModelConfig:
@@ -409,18 +469,119 @@ def _parse_paths_section(raw_section: Mapping[str, object]) -> PathsConfig:
     )
 
 
-def parse_phase0_config(raw_config: Mapping[str, object]) -> Phase0Config:
-    """파싱된 TOML 매핑 전체에 대해 키 완전성 및 D-001~D-006 도메인 제약을 검증한다."""
-    expected_top_sections = frozenset({
-        "model",
-        "quantization",
-        "loss",
-        "data",
-        "training",
-        "paths",
-    })
-    _require_exact_keys(raw_config, expected_top_sections, "root")
+def _parse_storage_section(raw_section: Mapping[str, object]) -> StorageConfig:
+    expected = frozenset({"drive_root", "logs_dir", "manifest_filename"})
+    _require_exact_keys(raw_section, expected, "[storage]")
+    config = StorageConfig(
+        drive_root=_require_str(raw_section, "drive_root", "[storage]"),
+        logs_dir=_require_str(raw_section, "logs_dir", "[storage]"),
+        manifest_filename=_require_str(raw_section, "manifest_filename", "[storage]"),
+    )
+    if "/" in config.manifest_filename or "\\" in config.manifest_filename:
+        raise ValueError(
+            f"[storage].manifest_filename must be a basename without path separators, got {config.manifest_filename!r}"
+        )
+    if not config.manifest_filename.endswith(".json"):
+        raise ValueError(
+            f"[storage].manifest_filename must end with '.json', got {config.manifest_filename!r}"
+        )
+    return config
 
+
+def _parse_miracl_prep_section(raw_section: Mapping[str, object]) -> MiraclPrepConfig:
+    expected = frozenset({
+        "queries_repo_id",
+        "corpus_repo_id",
+        "splits",
+        "download_max_retries",
+        "retry_initial_backoff_sec",
+        "max_missing_doc_ratio",
+        "cleanup_raw_corpus_after_filter",
+    })
+    _require_exact_keys(raw_section, expected, "[miracl_prep]")
+    config = MiraclPrepConfig(
+        queries_repo_id=_require_str(raw_section, "queries_repo_id", "[miracl_prep]"),
+        corpus_repo_id=_require_str(raw_section, "corpus_repo_id", "[miracl_prep]"),
+        splits=_require_str_tuple(raw_section, "splits", "[miracl_prep]"),
+        download_max_retries=_require_int(raw_section, "download_max_retries", "[miracl_prep]"),
+        retry_initial_backoff_sec=_require_float(
+            raw_section, "retry_initial_backoff_sec", "[miracl_prep]"
+        ),
+        max_missing_doc_ratio=_require_float(
+            raw_section, "max_missing_doc_ratio", "[miracl_prep]"
+        ),
+        cleanup_raw_corpus_after_filter=_require_bool(
+            raw_section, "cleanup_raw_corpus_after_filter", "[miracl_prep]"
+        ),
+    )
+    if "miracl" not in config.queries_repo_id.lower() or "miracl" not in config.corpus_repo_id.lower():
+        raise ValueError(
+            "queries_repo_id and corpus_repo_id must belong to the MIRACL dataset whitelist (D-005)"
+        )
+    if len(set(config.splits)) != len(config.splits):
+        raise ValueError("[miracl_prep].splits must not contain duplicate split names")
+    invalid_splits = [split for split in config.splits if split not in ALLOWED_MIRACL_SPLITS]
+    if invalid_splits:
+        raise ValueError(
+            f"[miracl_prep].splits contains unsupported splits {invalid_splits}; "
+            f"allowed: {sorted(ALLOWED_MIRACL_SPLITS)}"
+        )
+    if config.download_max_retries < 0:
+        raise ValueError("[miracl_prep].download_max_retries must be non-negative")
+    if config.retry_initial_backoff_sec < 0.0:
+        raise ValueError("[miracl_prep].retry_initial_backoff_sec must be non-negative")
+    if config.max_missing_doc_ratio < 0.0 or config.max_missing_doc_ratio >= 1.0:
+        raise ValueError("[miracl_prep].max_missing_doc_ratio must be in [0.0, 1.0)")
+    return config
+
+
+def _parse_runtime_section(raw_section: Mapping[str, object]) -> RuntimeConfig:
+    expected = frozenset({
+        "amp_dtype",
+        "prefer_gpu",
+        "fallback_gpu",
+        "should_keep_fp32_master_and_hps",
+        "bge_m3_dense_weight",
+        "bge_m3_sparse_weight",
+        "bge_m3_colbert_weight",
+    })
+    _require_exact_keys(raw_section, expected, "[runtime]")
+    config = RuntimeConfig(
+        amp_dtype=_require_str(raw_section, "amp_dtype", "[runtime]"),
+        prefer_gpu=_require_str(raw_section, "prefer_gpu", "[runtime]"),
+        fallback_gpu=_require_str(raw_section, "fallback_gpu", "[runtime]"),
+        should_keep_fp32_master_and_hps=_require_bool(
+            raw_section, "should_keep_fp32_master_and_hps", "[runtime]"
+        ),
+        bge_m3_dense_weight=_require_float(raw_section, "bge_m3_dense_weight", "[runtime]"),
+        bge_m3_sparse_weight=_require_float(raw_section, "bge_m3_sparse_weight", "[runtime]"),
+        bge_m3_colbert_weight=_require_float(raw_section, "bge_m3_colbert_weight", "[runtime]"),
+    )
+    if config.amp_dtype not in VALID_AMP_DTYPES:
+        raise ValueError(
+            f"[runtime].amp_dtype must be one of {sorted(VALID_AMP_DTYPES)}, got {config.amp_dtype!r}"
+        )
+    if not config.should_keep_fp32_master_and_hps:
+        raise ValueError(
+            "[runtime].should_keep_fp32_master_and_hps must be true per D-004 and D-008"
+        )
+    if (
+        config.bge_m3_dense_weight < 0.0
+        or config.bge_m3_sparse_weight < 0.0
+        or config.bge_m3_colbert_weight < 0.0
+    ):
+        raise ValueError("BGE-M3 hybrid component weights must be non-negative")
+    hybrid_weight_sum = (
+        config.bge_m3_dense_weight + config.bge_m3_sparse_weight + config.bge_m3_colbert_weight
+    )
+    if abs(hybrid_weight_sum - 1.0) > 1.0e-6:
+        raise ValueError(
+            f"BGE-M3 hybrid weights must sum to 1.0 per D-008, got {hybrid_weight_sum:.6f}"
+        )
+    return config
+
+
+def _parse_base_sections(raw_config: Mapping[str, object]) -> Phase0Config:
     model = _parse_model_section(_require_mapping(raw_config["model"], "[model]"))
     quantization = _parse_quantization_section(
         _require_mapping(raw_config["quantization"], "[quantization]")
@@ -457,11 +618,61 @@ def parse_phase0_config(raw_config: Mapping[str, object]) -> Phase0Config:
     )
 
 
-def load_phase0_config(config_path: str | Path) -> Phase0Config:
-    """TOML 설정 파일을 읽어 검증된 `Phase0Config`를 반환한다."""
+def parse_phase0_config(raw_config: Mapping[str, object]) -> Phase0Config:
+    """파싱된 TOML 매핑 전체에 대해 Phase 0 키 완전성 및 D-001~D-006 도메인 제약을 검증한다."""
+    _require_exact_keys(raw_config, _PHASE0_TOP_SECTIONS, "root")
+    return _parse_base_sections(raw_config)
+
+
+def parse_phase1_config(raw_config: Mapping[str, object]) -> Phase1Config:
+    """Phase 0 기본 섹션과 Phase 1 확장 섹션(`[storage]`, `[miracl_prep]`, `[runtime]`)을 모두 엄격 검증한다."""
+    _require_exact_keys(raw_config, _PHASE1_TOP_SECTIONS, "root")
+    base = _parse_base_sections(raw_config)
+    storage = _parse_storage_section(_require_mapping(raw_config["storage"], "[storage]"))
+    miracl_prep = _parse_miracl_prep_section(
+        _require_mapping(raw_config["miracl_prep"], "[miracl_prep]")
+    )
+    runtime = _parse_runtime_section(_require_mapping(raw_config["runtime"], "[runtime]"))
+
+    return Phase1Config(
+        model=base.model,
+        quantization=base.quantization,
+        loss=base.loss,
+        data=base.data,
+        training=base.training,
+        paths=base.paths,
+        storage=storage,
+        miracl_prep=miracl_prep,
+        runtime=runtime,
+    )
+
+
+def parse_config(raw_config: Mapping[str, object]) -> Phase0Config | Phase1Config:
+    """Phase 0 및 Phase 1 TOML 매핑을 자동 판별하되 미지 섹션·누락 키는 Fail-Loud로 차단한다."""
+    present_top_keys = frozenset(raw_config.keys())
+    if present_top_keys & _PHASE1_EXTRA_SECTIONS:
+        return parse_phase1_config(raw_config)
+    return parse_phase0_config(raw_config)
+
+
+def _read_toml_mapping(config_path: str | Path) -> dict[str, object]:
     resolved_path = Path(config_path)
     if not resolved_path.is_file():
         raise FileNotFoundError(f"Configuration file not found: {resolved_path}")
     with resolved_path.open("rb") as stream:
-        raw_config = tomllib.load(stream)
-    return parse_phase0_config(raw_config)
+        return tomllib.load(stream)
+
+
+def load_phase0_config(config_path: str | Path) -> Phase0Config:
+    """TOML 설정 파일을 읽어 검증된 `Phase0Config`를 반환한다."""
+    return parse_phase0_config(_read_toml_mapping(config_path))
+
+
+def load_phase1_config(config_path: str | Path) -> Phase1Config:
+    """Phase 1 TOML 설정 파일을 읽어 검증된 `Phase1Config`를 반환한다."""
+    return parse_phase1_config(_read_toml_mapping(config_path))
+
+
+def load_config(config_path: str | Path) -> Phase0Config | Phase1Config:
+    """`phase0_default.toml` 또는 `phase1_cjk.toml`을 읽어 엄격히 검증된 설정 객체를 반환한다."""
+    return parse_config(_read_toml_mapping(config_path))

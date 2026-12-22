@@ -1,6 +1,6 @@
 # DQ-embedder 설계 정본 (Architecture & Design Decisions)
 
-이 문서는 `DQ-embedder` 프로젝트의 확정 설계 결정(`D-001` ~ `D-007`)을 기록하는 단일 정본(Single Source of Truth)이다.
+이 문서는 `DQ-embedder` 프로젝트의 확정 설계 결정(`D-001` ~ `D-008`)과 단계별 검증 실측 기록을 관리하는 단일 정본(Single Source of Truth)이다.
 모든 `.agents/rules/` 규율 문서, `formal/` 순수 Lean 4 명세 및 `dq_oracle` JSON Reference Oracle, 그리고 후속 Python 구현은 본 문서를 기준으로 동기화한다.
 
 ---
@@ -95,3 +95,21 @@
 ## D-007: 외부 패키지 의존성 최소·단계별 승인 정책
 
 - 외부 Python 패키지는 사전 일괄 설치하지 않으며(Phase 0-A 외부 의존성 **0개**), 구현 단계에서 실제로 필요한 시점마다 **사용자 명시 승인 후 하나씩** 추가한다.
+
+---
+
+## D-008: Phase 1 CJK 시범 범위 및 실행 인프라
+
+- **대상 언어:** MIRACL `["ko", "ja", "zh"]` 3개 언어로 CJK 시범 범위를 고정한다(Train **5,657질의** / Dev **1,466질의**; CJK 시범 검증 성공 후 GCP 환경에서 다국어로 확장).
+- **영구 저장소 루트:** Google Drive 마운트 경로 `/content/drive/MyDrive/analytics/dq` 아래에 산출물 디렉토리(`data/miracl_prep/`, `shards/`, `checkpoints/`, `logs/`)를 단일 관리한다.
+- **GPU 및 정밀도:** `fp16` 혼합 정밀도를 기본으로 사용한다(Colab Pro **T4** 우선 시도 → VRAM OOM 또는 처리량 부족 시 **L4** 전환; 단, `D-003`·`D-004`·`D-006`에 따라 FP32 마스터 가중치, 옵티마이저 상태, 정규화 레이어, 그리고 HPS 채점·손실 경계는 모두 **FP32**를 유지한다).
+- **BGE-M3 추출 방식:** 의존성 충돌 방지를 위해 `FlagEmbedding` 패키지를 설치하지 않고, `transformers` + `torch`만으로 `BAAI/bge-m3` 본체와 `sparse_linear.pt`·`colbert_linear.pt` 가중치를 직접 로드해 하이브리드 점수(`0.4 * dense + 0.2 * sparse + 0.4 * colbert`)를 계산한다.
+
+---
+
+## 검증 실측 기록 (Verification Records)
+
+### Phase 0 CPU 전체 단위·차분 검증 실측 결과
+
+- **실측 환경:** Google Colab CPU (`Linux-6.6.159+-x86_64`, Python `3.13.18`, `torch 2.14.1+cpu`, `safetensors 0.8.0`, `pytest 9.2.0`, `cuda_available: False`)
+- **실행 명령 및 결과:** `pytest -v -m "not gpu and not external"` → **`37 passed in 13.12s`** (유료 GPU 비용 **USD 0**)

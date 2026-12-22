@@ -45,6 +45,25 @@ class MiraclRecord:
         if not self.positive_doc_ids:
             raise ValueError(f"MiraclRecord ({self.query_id}) requires at least one positive_doc_id")
 
+    @property
+    def query(self) -> str:
+        """질의 본문 텍스트 별칭 프로퍼티."""
+        return self.query_text
+
+    @property
+    def positive_passages(self) -> tuple[str, ...]:
+        """양성 문서 ID 순서에 대응하는 정규화 본문 패시지 튜플."""
+        return tuple(
+            self.documents[doc_id] for doc_id in self.positive_doc_ids if doc_id in self.documents
+        )
+
+    @property
+    def negative_passages(self) -> tuple[str, ...]:
+        """음성 문서 ID 순서에 대응하는 정규화 본문 패시지 튜플."""
+        return tuple(
+            self.documents[doc_id] for doc_id in self.negative_doc_ids if doc_id in self.documents
+        )
+
 
 @dataclass(frozen=True)
 class SingleLangBatch:
@@ -78,6 +97,15 @@ class PrepStats:
     skipped_corpus_rows: int
     matched_doc_count: int
     written_query_count: int
+
+
+@dataclass(frozen=True)
+class SplitWriteStats:
+    """단일 `(lang, split)` 정규화 JSONL 원자적 기록 결과 통계."""
+
+    written_query_count: int
+    positive_passage_count: int
+    negative_passage_count: int
 
 
 def is_monolingual_batch(batch: SingleLangBatch) -> bool:
@@ -244,6 +272,107 @@ def iter_filtered_corpus_documents(
     _check_corrupt_ratio(skipped_rows, total_rows, max_corrupt_row_ratio, "miracl_corpus")
 
 
+def select_eligible_query_ids(
+    queries_by_id: Mapping[str, str],
+    positives_by_query: Mapping[str, Iterable[str]],
+) -> tuple[str, ...]:
+    """양성 판정 문서가 최소 1개 존재하는 질의 ID만 정렬된 순서로 선별한다."""
+    eligible: list[str] = []
+    for query_id in sorted(queries_by_id.keys()):
+        if any(True for _ in positives_by_query.get(query_id, ())):
+            eligible.append(query_id)
+    return tuple(eligible)
+
+
+def collect_required_doc_ids(
+    eligible_query_ids: Iterable[str],
+    positives_by_query: Mapping[str, Iterable[str]],
+    negatives_by_query: Mapping[str, Iterable[str]],
+) -> frozenset[str]:
+    """선별된 질의들이 참조하는 양성·음성 문서 ID 합집합을 구성한다."""
+    required: set[str] = set()
+    for query_id in eligible_query_ids:
+        required.update(positives_by_query.get(query_id, ()))
+        required.update(negatives_by_query.get(query_id, ()))
+    return frozenset(required)
+
+
+def write_normalized_miracl_split_atomic(
+    *,
+    lang: str,
+    eligible_query_ids: Iterable[str],
+    queries_by_id: Mapping[str, str],
+    positives_by_query: Mapping[str, Iterable[str]],
+    negatives_by_query: Mapping[str, Iterable[str]],
+    matched_docs: Mapping[str, str],
+    output_jsonl_path: str | Path,
+) -> SplitWriteStats:
+    """필터링된 본문 사전을 이용해 `MiraclRecord` 호환 정규화 JSONL을 원자적으로 저장한다."""
+    if not lang.strip():
+        raise ValueError("lang must be a non-empty language code")
+
+    destination = Path(output_jsonl_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    written_queries = 0
+    positive_passages_total = 0
+    negative_passages_total = 0
+    temp_path: Path | None = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=destination.parent,
+            prefix=f".{destination.name}.tmp_",
+            suffix=".jsonl",
+            delete=False,
+        ) as temp_file:
+            temp_path = Path(temp_file.name)
+            for query_id in eligible_query_ids:
+                present_positives = [
+                    doc_id
+                    for doc_id in positives_by_query.get(query_id, ())
+                    if doc_id in matched_docs
+                ]
+                if not present_positives:
+                    continue
+                present_negatives = [
+                    doc_id
+                    for doc_id in negatives_by_query.get(query_id, ())
+                    if doc_id in matched_docs and doc_id not in present_positives
+                ]
+                referenced_ids = present_positives + present_negatives
+                record_payload = {
+                    "dataset": "miracl",
+                    "lang": lang,
+                    "query_id": query_id,
+                    "query_text": queries_by_id[query_id],
+                    "positive_doc_ids": present_positives,
+                    "negative_doc_ids": present_negatives,
+                    "documents": {doc_id: matched_docs[doc_id] for doc_id in referenced_ids},
+                }
+                temp_file.write(json.dumps(record_payload, ensure_ascii=False) + "\n")
+                written_queries += 1
+                positive_passages_total += len(present_positives)
+                negative_passages_total += len(present_negatives)
+
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+
+        os.replace(temp_path, destination)
+        temp_path = None
+    except BaseException:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink()
+        raise
+
+    return SplitWriteStats(
+        written_query_count=written_queries,
+        positive_passage_count=positive_passages_total,
+        negative_passage_count=negative_passages_total,
+    )
+
+
 def prepare_miracl_jsonl_atomic(
     *,
     lang: str,
@@ -266,21 +395,18 @@ def prepare_miracl_jsonl_atomic(
         max_corrupt_row_ratio=max_corrupt_row_ratio,
     )
 
-    required_ids_mutable: set[str] = set()
-    eligible_query_ids: list[str] = []
-    for query_id in sorted(queries_by_id.keys()):
-        pos_ids = positives_by_query.get(query_id, [])
-        if not pos_ids:
-            continue
-        eligible_query_ids.append(query_id)
-        required_ids_mutable.update(pos_ids)
-        required_ids_mutable.update(negatives_by_query.get(query_id, []))
+    eligible_query_ids = select_eligible_query_ids(queries_by_id, positives_by_query)
+    required_doc_ids = collect_required_doc_ids(
+        eligible_query_ids,
+        positives_by_query,
+        negatives_by_query,
+    )
 
     corpus_counters: list[int] = []
     matched_docs: dict[str, str] = {}
     for doc_id, combined_text in iter_filtered_corpus_documents(
         corpus_paths,
-        frozenset(required_ids_mutable),
+        required_doc_ids,
         max_corrupt_row_ratio=max_corrupt_row_ratio,
         stats_sink=corpus_counters,
     ):
@@ -289,54 +415,15 @@ def prepare_miracl_jsonl_atomic(
     total_corpus = corpus_counters[0] if corpus_counters else 0
     skipped_corpus = corpus_counters[1] if corpus_counters else 0
 
-    destination = Path(output_jsonl_path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    written_queries = 0
-    temp_path: Path | None = None
-
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=destination.parent,
-            prefix=f".{destination.name}.tmp_",
-            suffix=".jsonl",
-            delete=False,
-        ) as temp_file:
-            temp_path = Path(temp_file.name)
-            for query_id in eligible_query_ids:
-                present_positives = [
-                    doc_id for doc_id in positives_by_query[query_id] if doc_id in matched_docs
-                ]
-                if not present_positives:
-                    continue
-                present_negatives = [
-                    doc_id
-                    for doc_id in negatives_by_query.get(query_id, [])
-                    if doc_id in matched_docs and doc_id not in present_positives
-                ]
-                referenced_ids = present_positives + present_negatives
-                record_payload = {
-                    "dataset": "miracl",
-                    "lang": lang,
-                    "query_id": query_id,
-                    "query_text": queries_by_id[query_id],
-                    "positive_doc_ids": present_positives,
-                    "negative_doc_ids": present_negatives,
-                    "documents": {doc_id: matched_docs[doc_id] for doc_id in referenced_ids},
-                }
-                temp_file.write(json.dumps(record_payload, ensure_ascii=False) + "\n")
-                written_queries += 1
-
-            temp_file.flush()
-            os.fsync(temp_file.fileno())
-
-        os.replace(temp_path, destination)
-        temp_path = None
-    except BaseException:
-        if temp_path is not None and temp_path.exists():
-            temp_path.unlink()
-        raise
+    write_stats = write_normalized_miracl_split_atomic(
+        lang=lang,
+        eligible_query_ids=eligible_query_ids,
+        queries_by_id=queries_by_id,
+        positives_by_query=positives_by_query,
+        negatives_by_query=negatives_by_query,
+        matched_docs=matched_docs,
+        output_jsonl_path=output_jsonl_path,
+    )
 
     return PrepStats(
         total_topic_rows=total_topics,
@@ -346,7 +433,7 @@ def prepare_miracl_jsonl_atomic(
         total_corpus_rows=total_corpus,
         skipped_corpus_rows=skipped_corpus,
         matched_doc_count=len(matched_docs),
-        written_query_count=written_queries,
+        written_query_count=write_stats.written_query_count,
     )
 
 

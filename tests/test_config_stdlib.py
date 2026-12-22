@@ -8,15 +8,22 @@ import tomllib
 import unittest
 
 from dq_embedder.config import (
+    Phase0Config,
+    Phase1Config,
     is_allowed_dataset,
     is_superblock_aligned,
+    load_config,
     load_phase0_config,
+    load_phase1_config,
+    parse_config,
     parse_phase0_config,
+    parse_phase1_config,
     validate_superblock_dim,
 )
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH: Path = REPO_ROOT / "configs" / "phase0_default.toml"
+PHASE1_CJK_CONFIG_PATH: Path = REPO_ROOT / "configs" / "phase1_cjk.toml"
 
 
 class Phase0ConfigStdlibTests(unittest.TestCase):
@@ -113,6 +120,50 @@ class Phase0ConfigStdlibTests(unittest.TestCase):
         raw_config["quantization"] = quant_section
         with self.assertRaisesRegex(ValueError, "norm_scheme"):
             parse_phase0_config(raw_config)
+
+    def _load_raw_phase1_dict(self) -> dict[str, object]:
+        with PHASE1_CJK_CONFIG_PATH.open("rb") as stream:
+            return tomllib.load(stream)
+
+    def test_load_phase1_cjk_config_and_unified_dispatcher(self) -> None:
+        phase1_cfg = load_phase1_config(PHASE1_CJK_CONFIG_PATH)
+        self.assertIsInstance(phase1_cfg, Phase1Config)
+        self.assertIsInstance(phase1_cfg, Phase0Config)
+        self.assertEqual(phase1_cfg.data.languages, ("ko", "ja", "zh"))
+        self.assertEqual(phase1_cfg.miracl_prep.splits, ("train", "dev"))
+        self.assertEqual(phase1_cfg.storage.drive_root, "/content/drive/MyDrive/analytics/dq")
+        self.assertEqual(phase1_cfg.runtime.amp_dtype, "fp16")
+        self.assertEqual(phase1_cfg.miracl_prep.download_max_retries, 3)
+        self.assertAlmostEqual(phase1_cfg.miracl_prep.max_missing_doc_ratio, 0.01)
+        self.assertTrue(phase1_cfg.miracl_prep.cleanup_raw_corpus_after_filter)
+        self.assertTrue(phase1_cfg.runtime.should_keep_fp32_master_and_hps)
+
+        auto_p0 = load_config(DEFAULT_CONFIG_PATH)
+        auto_p1 = load_config(PHASE1_CJK_CONFIG_PATH)
+        self.assertNotIsInstance(auto_p0, Phase1Config)
+        self.assertIsInstance(auto_p1, Phase1Config)
+
+    def test_reject_phase1_unknown_or_invalid_keys_fail_loud(self) -> None:
+        raw_extra = self._load_raw_phase1_dict()
+        prep_section = copy.deepcopy(raw_extra["miracl_prep"])
+        assert isinstance(prep_section, dict)
+        prep_section["unexpected_toggle"] = True
+        raw_extra["miracl_prep"] = prep_section
+        with self.assertRaisesRegex(ValueError, "Unknown configuration keys"):
+            parse_phase1_config(raw_extra)
+
+        raw_partial = self._load_raw_phase1_dict()
+        del raw_partial["runtime"]
+        with self.assertRaisesRegex(ValueError, "Missing required keys"):
+            parse_config(raw_partial)
+
+        raw_bad_hps = self._load_raw_phase1_dict()
+        runtime_section = copy.deepcopy(raw_bad_hps["runtime"])
+        assert isinstance(runtime_section, dict)
+        runtime_section["should_keep_fp32_master_and_hps"] = False
+        raw_bad_hps["runtime"] = runtime_section
+        with self.assertRaisesRegex(ValueError, "should_keep_fp32_master_and_hps"):
+            parse_phase1_config(raw_bad_hps)
 
 
 if __name__ == "__main__":

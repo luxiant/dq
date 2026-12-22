@@ -1,0 +1,83 @@
+# DQ-embedder Phase 1 CJK(ko/ja/zh) 시범 파이프라인 설정 파일 (D-001 ~ D-008)
+
+[model]
+student_name = "Alibaba-NLP/gte-multilingual-base"
+teacher_dense_name = "Qwen/Qwen3-Embedding-4B"
+teacher_hybrid_name = "BAAI/bge-m3"
+num_layers = 12
+hidden_dim = 768
+ffn_dim = 3072
+pooling_mode = "cls"
+
+[quantization]
+subblock_size = 32
+superblock_size = 256
+early_layer_cutoff = 3
+embedding_scheme = "Q4_K"
+early_linear_scheme = "Q4_K"
+attention_scheme = "Q4_K"
+late_ffn_scheme = "Q3_K"
+norm_scheme = "FP32"
+initial_lsq_step = 0.05
+initial_seq_alpha = 0.5
+
+[loss]
+teacher_qwen_weight = 0.5
+teacher_bge_weight = 0.5
+minmax_eps = 1.0e-12
+tau_kd = 0.05
+tau_student = 0.05
+false_negative_margin = 0.1
+weight_sd_kl = 1.0
+weight_masked_infonce = 1.0
+weight_gor = 0.1
+
+[data]
+dataset_name = "miracl"
+languages = ["ko", "ja", "zh"]
+multinomial_alpha = 0.5
+batch_size = 16
+top_k_candidates = 16
+num_shards = 16
+shard_max_records = 1024
+stream_buffer_size = 256
+max_corrupt_row_ratio = 0.01
+
+[training]
+seed = 42
+learning_rate_stage1 = 5.0e-5
+learning_rate_stage2 = 1.0e-5
+weight_decay_stage1 = 0.1
+weight_decay_stage2 = 0.0
+max_grad_norm = 1.0
+dry_run_steps = 5
+checkpoint_interval_steps = 500
+
+[paths]
+prepared_dir = "/content/drive/MyDrive/analytics/dq/data/miracl_prep"
+shards_dir = "/content/drive/MyDrive/analytics/dq/shards"
+checkpoints_dir = "/content/drive/MyDrive/analytics/dq/checkpoints"
+tmp_dir = "tmp"
+
+[storage]
+drive_root = "/content/drive/MyDrive/analytics/dq"
+logs_dir = "/content/drive/MyDrive/analytics/dq/logs"
+manifest_filename = "prep_manifest.json"
+
+[miracl_prep]
+queries_repo_id = "miracl/miracl"
+corpus_repo_id = "miracl/miracl-corpus"
+splits = ["train", "dev"]
+download_max_retries = 3
+retry_initial_backoff_sec = 1.0
+max_missing_doc_ratio = 0.01
+cleanup_raw_corpus_after_filter = true
+
+[runtime]
+amp_dtype = "fp16"
+prefer_gpu = "T4"
+fallback_gpu = "L4"
+should_keep_fp32_master_and_hps = true
+bge_m3_dense_weight = 0.4
+bge_m3_sparse_weight = 0.2
+bge_m3_colbert_weight = 0.4
