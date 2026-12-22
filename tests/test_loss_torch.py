@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -170,13 +172,19 @@ def test_protect_all_multi_positive_siblings_and_mp_nce_bounds() -> None:
 
 
 def test_quarto_two_sided_off_diagonal_and_length_adaptation() -> None:
-    weights = compute_quarto_query_weights([1, 8, 64, 512, 1000000], ref_length=64.0)
+    weights = compute_quarto_query_weights(
+        [1, 8, 64, 512, 1_000_000, 100_000_000],
+        ref_length=64.0,
+    )
     # l=1 -> safe l=2 -> log10(64)/log10(2)=6.0 -> clamped to 4.0
     assert abs(float(weights[0].item()) - 4.0) < 1.0e-6
     assert abs(float(weights[1].item()) - 2.0) < 1.0e-6
     assert abs(float(weights[2].item()) - 1.0) < 1.0e-6
     assert float(weights[3].item()) < 1.0
-    assert abs(float(weights[4].item()) - 0.25) < 1.0e-6
+    # l=1_000_000 (< 64**4 = 16_777_216) -> log10(64)/6 = log10(2) (클램핑 미발동)
+    assert abs(float(weights[4].item()) - math.log10(2.0)) < 1.0e-6
+    # l=100_000_000 (>= 64**4 = 16_777_216) -> 0.25 하한 클램핑 발동
+    assert abs(float(weights[5].item()) - 0.25) < 1.0e-6
 
     q_sim = torch.tensor(
         [[1.0, 0.25, -0.10], [0.25, 1.0, 0.15], [-0.10, 0.15, 1.0]],

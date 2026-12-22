@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from dq_embedder.config import Phase0Config, load_phase0_config
 from dq_embedder.loss import compute_attention_relation_kl_loss
@@ -55,7 +56,7 @@ class _NativeGteMlp(nn.Module):
         self.down_proj = nn.Linear(ffn_dim, dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(torch.silu(self.gate_proj(x)) * self.up_proj(x))
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
 class _NativeGteLayer(nn.Module):
@@ -118,7 +119,7 @@ class _FusedNewMlp(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         up, gate = self.up_gate_proj(x).chunk(2, dim=-1)
-        return self.down_proj(torch.silu(gate) * up)
+        return self.down_proj(F.silu(gate) * up)
 
 
 class _FusedNewLayer(nn.Module):

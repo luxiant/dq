@@ -10,6 +10,7 @@ from typing import Sequence
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from dq_embedder.config import Phase1Config, load_phase1_config
 from dq_embedder.data import write_normalized_miracl_split_atomic
@@ -108,7 +109,7 @@ class _TinyMlp(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         u, g = self.up_gate_proj(x).chunk(2, dim=-1)
-        return self.down_proj(torch.silu(g) * u)
+        return self.down_proj(F.silu(g) * u)
 
 
 class _TinyLayer(nn.Module):
