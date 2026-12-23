@@ -1286,6 +1286,15 @@ def _seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _release_cuda_cache(resolved_device: Any) -> None:
+    """평가·학습 전환 경계에서 미참조 객체와 CUDA 캐시 블록을 회수해 L4 VRAM 단편화를 정리한다."""
+    if getattr(resolved_device, "type", None) == "cuda":
+        import torch
+
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
 def run_phase1c_dryrun(
     config: Phase1Config,
     *,
@@ -1323,7 +1332,7 @@ def run_phase1c_dryrun(
                 "amp_dtype='bf16' requested, but current CUDA GPU does not support native BF16"
             )
         torch.cuda.synchronize()
-        torch.cuda.empty_cache()
+        _release_cuda_cache(resolved_device)
         torch.cuda.reset_peak_memory_stats()
         device_name = torch.cuda.get_device_name(resolved_device)
         total_vram_mb = float(
@@ -1373,69 +1382,77 @@ def run_phase1c_dryrun(
             hf_token=hf_token,
         )
 
-    student_model = _make_backbone()
-
-    # ---------------- Gate 1: 스텝 0 양자화 무결성 (100질의 미니 dev FP16 원본 vs 0-step QAT) ----------------
-    orig_dev_report = evaluate_judged_pool_hps(
-        student_model,
-        tokenizer,
-        prepared_dir=config.paths.prepared_dir,
-        languages=config.data.languages,
-        model_label="fp16_original_step0",
-        eval_batch_size=config.training.eval_batch_size,
-        max_seq_length=config.training.student_max_seq_length,
-        amp_dtype=config.runtime.amp_dtype,
-        device=resolved_device,
-        max_total_queries=config.training.dryrun_eval_queries,
-        bootstrap_resamples=config.training.bootstrap_resamples,
-        bootstrap_seed=config.training.seed,
-    )
-
-    # ---------------- Gate 2: 혼합 K-Quant 주입 전수 감사 ----------------
-    audit: QuantizationAudit = inject_mixed_kquant_qat(student_model, config)
-    if config.training.use_gradient_checkpointing and hasattr(
-        student_model, "gradient_checkpointing_enable"
-    ):
-        enable_qat_gradient_checkpointing(student_model)
-
-    step0_qat_report = evaluate_judged_pool_hps(
-        student_model,
-        tokenizer,
-        prepared_dir=config.paths.prepared_dir,
-        languages=config.data.languages,
-        model_label="qat_mse_init_step0",
-        eval_batch_size=config.training.eval_batch_size,
-        max_seq_length=config.training.student_max_seq_length,
-        amp_dtype=config.runtime.amp_dtype,
-        device=resolved_device,
-        max_total_queries=config.training.dryrun_eval_queries,
-        baseline_report=orig_dev_report,
-        bootstrap_resamples=config.training.bootstrap_resamples,
-        bootstrap_seed=config.training.seed,
-    )
-    step0_ndcg_drop = orig_dev_report.macro_ndcg_at_10 - step0_qat_report.macro_ndcg_at_10
-    gate1_passed = math.isfinite(step0_ndcg_drop) and (step0_ndcg_drop <= max_step0_ndcg_drop)
-    gate2_passed = (audit.unclassified_linear_count == 0) and (audit.norm_fp32_count > 0)
-
-    frozen_teacher = maybe_create_frozen_self_teacher(
-        config,
-        lambda_ad_override=lambda_ad,
-        backbone_factory=backbone_factory,
-        device=resolved_device,
-        amp_dtype=config.runtime.amp_dtype,
-        attn_implementation=config.runtime.student_attn_implementation,
-        hf_token=hf_token,
-    )
-    student_capture = (
-        LayerAttentionRelationCapture(
-            student_model,
-            layer_index=config.loss.self_teacher_layer_index,
-        )
-        if frozen_teacher is not None
-        else None
-    )
+    student_model: Any = None
+    frozen_teacher: FrozenSelfTeacher | None = None
+    student_capture: LayerAttentionRelationCapture | None = None
+    optimizer: Any = None
+    scheduler: Any = None
+    scaler: Any = None
 
     try:
+        student_model = _make_backbone()
+
+        # ---------------- Gate 1: 스텝 0 양자화 무결성 (100질의 미니 dev FP16 원본 vs 0-step QAT) ----------------
+        orig_dev_report = evaluate_judged_pool_hps(
+            student_model,
+            tokenizer,
+            prepared_dir=config.paths.prepared_dir,
+            languages=config.data.languages,
+            model_label="fp16_original_step0",
+            eval_batch_size=config.training.eval_batch_size,
+            max_seq_length=config.training.student_max_seq_length,
+            amp_dtype=config.runtime.amp_dtype,
+            device=resolved_device,
+            max_total_queries=config.training.dryrun_eval_queries,
+            bootstrap_resamples=config.training.bootstrap_resamples,
+            bootstrap_seed=config.training.seed,
+        )
+        _release_cuda_cache(resolved_device)
+
+        # ---------------- Gate 2: 혼합 K-Quant 주입 전수 감사 ----------------
+        audit: QuantizationAudit = inject_mixed_kquant_qat(student_model, config)
+        if config.training.use_gradient_checkpointing and hasattr(
+            student_model, "gradient_checkpointing_enable"
+        ):
+            enable_qat_gradient_checkpointing(student_model)
+
+        step0_qat_report = evaluate_judged_pool_hps(
+            student_model,
+            tokenizer,
+            prepared_dir=config.paths.prepared_dir,
+            languages=config.data.languages,
+            model_label="qat_mse_init_step0",
+            eval_batch_size=config.training.eval_batch_size,
+            max_seq_length=config.training.student_max_seq_length,
+            amp_dtype=config.runtime.amp_dtype,
+            device=resolved_device,
+            max_total_queries=config.training.dryrun_eval_queries,
+            baseline_report=orig_dev_report,
+            bootstrap_resamples=config.training.bootstrap_resamples,
+            bootstrap_seed=config.training.seed,
+        )
+        _release_cuda_cache(resolved_device)
+        step0_ndcg_drop = orig_dev_report.macro_ndcg_at_10 - step0_qat_report.macro_ndcg_at_10
+        gate1_passed = math.isfinite(step0_ndcg_drop) and (step0_ndcg_drop <= max_step0_ndcg_drop)
+        gate2_passed = (audit.unclassified_linear_count == 0) and (audit.norm_fp32_count > 0)
+
+        frozen_teacher = maybe_create_frozen_self_teacher(
+            config,
+            lambda_ad_override=lambda_ad,
+            backbone_factory=backbone_factory,
+            device=resolved_device,
+            amp_dtype=config.runtime.amp_dtype,
+            attn_implementation=config.runtime.student_attn_implementation,
+            hf_token=hf_token,
+        )
+        student_capture = (
+            LayerAttentionRelationCapture(
+                student_model,
+                layer_index=config.loss.self_teacher_layer_index,
+            )
+            if frozen_teacher is not None
+            else None
+        )
         samples_by_lang = load_joined_qat_samples_by_language(config)
         total_corpus_queries = sum(len(v) for v in samples_by_lang.values())
         epoch0_batches = build_epoch_monolingual_batches(
@@ -1487,6 +1504,7 @@ def run_phase1c_dryrun(
             device=resolved_device,
         )
         optimizer.zero_grad(set_to_none=True)
+        _release_cuda_cache(resolved_device)
 
         # ---------------- Gate 3 & 4 & 5: 10스텝 본 드라이런 ----------------
         dry_steps = config.training.dry_run_steps
@@ -1785,6 +1803,12 @@ def run_phase1c_dryrun(
             student_capture.close()
         if frozen_teacher is not None:
             frozen_teacher.close()
+        optimizer = None
+        scheduler = None
+        scaler = None
+        student_capture = None
+        frozen_teacher = None
+        student_model = None
         gc.collect()
         if resolved_device.type == "cuda":
             torch.cuda.empty_cache()
@@ -1877,15 +1901,17 @@ def run_phase1c_qat_training(
         if device is not None
         else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     )
-    if (
-        resolved_device.type == "cuda"
-        and config.runtime.amp_dtype == "bf16"
-        and hasattr(torch.cuda, "is_bf16_supported")
-        and not bool(torch.cuda.is_bf16_supported())
-    ):
-        raise RuntimeError(
-            "amp_dtype='bf16' requested, but current CUDA GPU does not support native BF16"
-        )
+    if resolved_device.type == "cuda":
+        if (
+            config.runtime.amp_dtype == "bf16"
+            and hasattr(torch.cuda, "is_bf16_supported")
+            and not bool(torch.cuda.is_bf16_supported())
+        ):
+            raise RuntimeError(
+                "amp_dtype='bf16' requested, but current CUDA GPU does not support native BF16"
+            )
+        torch.cuda.synchronize()
+        _release_cuda_cache(resolved_device)
 
     lambda_ad = (
         config.loss.lambda_ad if lambda_ad_override is None else float(lambda_ad_override)
@@ -1923,42 +1949,48 @@ def run_phase1c_qat_training(
         if tokenizer_factory is not None
         else load_gte_student_tokenizer(config.model.student_name, hf_token=hf_token)
     )
-    student_model = (
-        backbone_factory().to(device=resolved_device)
-        if backbone_factory is not None
-        else load_gte_student_backbone(
-            config.model.student_name,
-            torch_dtype=torch.float32,
-            attn_implementation=config.runtime.student_attn_implementation,
-            device=resolved_device,
-            hf_token=hf_token,
-        )
-    )
-    audit = inject_mixed_kquant_qat(student_model, config)
-    if config.training.use_gradient_checkpointing and hasattr(
-        student_model, "gradient_checkpointing_enable"
-    ):
-        enable_qat_gradient_checkpointing(student_model)
-
-    frozen_teacher = maybe_create_frozen_self_teacher(
-        config,
-        lambda_ad_override=lambda_ad,
-        backbone_factory=backbone_factory,
-        device=resolved_device,
-        amp_dtype=config.runtime.amp_dtype,
-        attn_implementation=config.runtime.student_attn_implementation,
-        hf_token=hf_token,
-    )
-    student_capture = (
-        LayerAttentionRelationCapture(
-            student_model,
-            layer_index=config.loss.self_teacher_layer_index,
-        )
-        if frozen_teacher is not None
-        else None
-    )
+    student_model: Any = None
+    frozen_teacher: FrozenSelfTeacher | None = None
+    student_capture: LayerAttentionRelationCapture | None = None
+    optimizer: Any = None
+    scheduler: Any = None
+    scaler: Any = None
 
     try:
+        student_model = (
+            backbone_factory().to(device=resolved_device)
+            if backbone_factory is not None
+            else load_gte_student_backbone(
+                config.model.student_name,
+                torch_dtype=torch.float32,
+                attn_implementation=config.runtime.student_attn_implementation,
+                device=resolved_device,
+                hf_token=hf_token,
+            )
+        )
+        audit = inject_mixed_kquant_qat(student_model, config)
+        if config.training.use_gradient_checkpointing and hasattr(
+            student_model, "gradient_checkpointing_enable"
+        ):
+            enable_qat_gradient_checkpointing(student_model)
+
+        frozen_teacher = maybe_create_frozen_self_teacher(
+            config,
+            lambda_ad_override=lambda_ad,
+            backbone_factory=backbone_factory,
+            device=resolved_device,
+            amp_dtype=config.runtime.amp_dtype,
+            attn_implementation=config.runtime.student_attn_implementation,
+            hf_token=hf_token,
+        )
+        student_capture = (
+            LayerAttentionRelationCapture(
+                student_model,
+                layer_index=config.loss.self_teacher_layer_index,
+            )
+            if frozen_teacher is not None
+            else None
+        )
         samples_by_lang = load_joined_qat_samples_by_language(config)
         epoch_schedules = [
             build_epoch_monolingual_batches(
@@ -2123,6 +2155,8 @@ def run_phase1c_qat_training(
                     skipped_steps=skipped_steps,
                     lambda_ad=lambda_ad,
                 )
+                optimizer.zero_grad(set_to_none=True)
+                _release_cuda_cache(resolved_device)
                 break
 
             completed_epochs = ep_idx + 1
@@ -2156,6 +2190,21 @@ def run_phase1c_qat_training(
                 lambda_ad=lambda_ad,
             )
             epoch_ckpt_paths.append(ep_ckpt_path)
+            optimizer.zero_grad(set_to_none=True)
+            _release_cuda_cache(resolved_device)
+
+        final_scale = float(scaler.get_scale()) if scaler.is_enabled() else 1.0
+        if student_capture is not None:
+            student_capture.close()
+            student_capture = None
+        if frozen_teacher is not None:
+            frozen_teacher.close()
+            frozen_teacher = None
+        optimizer = None
+        scheduler = None
+        scaler = None
+        student_model = None
+        _release_cuda_cache(resolved_device)
 
         merged_path_str: str | None = None
         if epoch_ckpt_paths:
@@ -2170,7 +2219,6 @@ def run_phase1c_qat_training(
             )
             merged_path_str = str(merged_dest)
 
-        final_scale = float(scaler.get_scale()) if scaler.is_enabled() else 1.0
         summary = Phase1CTrainSummary(
             schema_version=PHASE1C_TRAIN_SCHEMA_VERSION,
             completed_epochs=completed_epochs,
@@ -2201,6 +2249,12 @@ def run_phase1c_qat_training(
             student_capture.close()
         if frozen_teacher is not None:
             frozen_teacher.close()
+        optimizer = None
+        scheduler = None
+        scaler = None
+        student_capture = None
+        frozen_teacher = None
+        student_model = None
         gc.collect()
         if resolved_device.type == "cuda":
             torch.cuda.empty_cache()

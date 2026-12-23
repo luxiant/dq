@@ -181,15 +181,18 @@ Phase 1-C CJK 시범 학습 및 `ko` Full-Corpus Go 판정을 바탕으로, Phas
   - NVIDIA L4 네이티브 `amp_dtype = "bf16"`을 사용한다(`GradScaler(enabled=False)` 비활성; 단, `D-003`·`D-004`·`D-006`·`D-010`에 따라 최종 채점·4항 손실 HPS 경계, 정규화 레이어, 양자화 스케일, FP32 마스터 가중치 및 옵티마이저 상태는 모두 **FP32**를 유지한다).
   - Phase 1 CJK 체크포인트에서 이어 학습하지 않고 원본 `Alibaba-NLP/gte-multilingual-base` FP 가중치에서 신규 시작하며, 체크포인트 디렉토리는 `/content/drive/MyDrive/analytics/dq/checkpoints_phase2` 및 접두사 `checkpoint_prefix = "phase2c"`로 격리해 Phase 1 산출물을 보호한다.
 - **Phase 2 배치 및 학습 스케줄:**
-  - `effective_batch_size = 64` (`GradCache` `micro_batch_size = 4 × 16` 청크, 단일 언어 배치, 다항 샘플링 `alpha = 0.5`).
+  - `effective_batch_size = 64` (`GradCache` `micro_batch_size = 2 × 32` 청크, 단일 언어 배치, 다항 샘플링 `alpha = 0.5`).
   - 기본 `epochs = 2` (10스텝 드라이런 실측 시간·예산에 따라 3에폭 상향 가능), `merge_last_k_epochs = 2`, `save_every_steps = 100`, `lambda_ad = 0.5` (드라이런 Gate 3 그래디언트 비율 재검증).
 - **Judged-Pool 분리 리포트 및 Full-Corpus 평가 가속:**
   - Judged-Pool 평가는 `seen_languages`(16개 학습 언어)와 `heldout_eval_languages`(`de`, `yo`) 각각의 Macro nDCG@10·MRR@10 및 기준선 대비 Paired Bootstrap 95% CI를 분리 산출·표기한다.
   - Full-Corpus 평가 범위는 3,289만 패시지 `en`을 제외하고 다문자 대표 4개 언어 **`ko, ar, hi, sw`**에 대해 **`1_fp16_original` vs. `4_qat_merged_recalibrated` 2종**만 비교 평가한다.
   - 평가 가속 패치(FP32 HPS 불변 유지):
     1. `eval()` 추론 전용 가짜 양자화 가중치 캐싱 컨텍스트(`cached_eval_quantization(model)`)로 매 배치 `G = 32` 블록 양자화 반복을 제거하고 컨텍스트 종료(`finally`) 시 캐시를 즉시 해제한다.
-    2. 고정 배치 크기 `full_corpus_eval_batch_size = 256`과 스트리밍 청크(4,096~8,192 패시지) 내부 텍스트 길이 순 정렬 인코딩 → 원래 문서 ID 역매핑으로 패딩 연산 낭비를 줄인다(최종 `[CLS]` L2 정규화 및 코사인 유사도는 `torch.float32` HPS 엄수).
+    2. 고정 배치 크기 `full_corpus_eval_batch_size = 128`과 스트리밍 청크(4,096~8,192 패시지) 내부 텍스트 길이 순 정렬 인코딩 → 원래 문서 ID 역매핑으로 패딩 연산 낭비를 줄인다(최종 `[CLS]` L2 정규화 및 코사인 유사도는 `torch.float32` HPS 엄수).
     3. 언어당 원시 `docs-*.jsonl.gz` 분할을 **1회만 다운로드·로컬 캐싱**해 평가 대상 모델들이 공유 재사용한 뒤 해당 언어 평가 완료 즉시 삭제하며, 언어 1개가 끝날 때마다 중간 평가 리포트를 Google Drive에 원자적 저장해 재실행 시 완료 언어 자동 스킵을 지원한다.
+- **A100 드라이런 실측 및 L4(22.03 GB) VRAM 최적화 조정:**
+  - 초기 `micro_batch_size = 4`, `eval_batch_size = 64` 조건의 A100 10스텝 BF16 드라이런에서 6대 합격 게이트 전원 통과 및 `lambda_ad = 0.5` 적중을 확인했으나, `peak_vram_mb = 23,515.46 MB`로 실측되어 L4(`22.03 GB`) 한계를 소폭 초과했다.
+  - L4 적합성 확보와 야간 무인 평가 OOM 방지를 위해 `effective_batch_size = 64`·`epochs = 2`·`amp_dtype = "bf16"`·`lambda_ad = 0.5`는 유지한 채 `micro_batch_size = 2`, `eval_batch_size = 32`, `full_corpus_eval_batch_size = 128`로 하향 조정하고, `expandable_segments:True` 및 평가·학습 전환 경계 CUDA 캐시 정리를 적용한다.
 
 ---
 

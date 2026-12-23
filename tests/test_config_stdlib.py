@@ -320,7 +320,8 @@ class Phase0AndPhase1ConfigStdlibTests(unittest.TestCase):
 
         self.assertEqual(phase2_cfg.runtime.amp_dtype, "bf16")
         self.assertEqual(phase2_cfg.training.effective_batch_size, 64)
-        self.assertEqual(phase2_cfg.training.micro_batch_size, 4)
+        self.assertEqual(phase2_cfg.training.micro_batch_size, 2)
+        self.assertEqual(phase2_cfg.training.eval_batch_size, 32)
         self.assertEqual(phase2_cfg.training.epochs, 2)
         self.assertEqual(phase2_cfg.training.merge_last_k_epochs, 2)
         self.assertEqual(phase2_cfg.training.save_every_steps, 100)
@@ -372,7 +373,7 @@ class Phase0AndPhase1ConfigStdlibTests(unittest.TestCase):
             phase2_cfg.runtime.full_corpus_eval_languages,
             ("ko", "ar", "hi", "sw"),
         )
-        self.assertEqual(phase2_cfg.runtime.full_corpus_eval_batch_size, 256)
+        self.assertEqual(phase2_cfg.runtime.full_corpus_eval_batch_size, 128)
         self.assertEqual(
             phase2_cfg.runtime.full_corpus_eval_models,
             ("1_fp16_original", "4_qat_merged_recalibrated"),

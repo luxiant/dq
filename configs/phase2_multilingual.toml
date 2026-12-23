@@ -59,7 +59,7 @@ max_corrupt_row_ratio = 0.01
 [training]
 seed = 42
 epochs = 2
-micro_batch_size = 4
+micro_batch_size = 2
 effective_batch_size = 64
 warmup_ratio = 0.10
 lr_linear = 1.5e-5
@@ -79,7 +79,7 @@ dry_run_steps = 10
 checkpoint_interval_steps = 200
 save_every_steps = 100
 merge_last_k_epochs = 2
-eval_batch_size = 64
+eval_batch_size = 32
 dryrun_eval_queries = 100
 bootstrap_resamples = 1000
 student_max_seq_length = 512
@@ -118,7 +118,7 @@ dryrun_report_filename = "phase2c_dryrun_report.json"
 final_eval_report_filename = "phase2c_final_eval_report.json"
 full_corpus_top_k = 100
 full_corpus_eval_languages = ["ko", "ar", "hi", "sw"]
-full_corpus_eval_batch_size = 256
+full_corpus_eval_batch_size = 128
 full_corpus_eval_models = ["1_fp16_original", "4_qat_merged_recalibrated"]
 
 [teacher_extract]
