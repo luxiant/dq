@@ -15,7 +15,6 @@ import unittest
 from dq_embedder.data import (
     MiraclRecord,
     SingleLangBatch,
-    compute_deterministic_shard_index,
     compute_multinomial_language_weights,
     is_monolingual_batch,
     iter_miracl_records,

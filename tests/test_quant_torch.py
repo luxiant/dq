@@ -11,6 +11,7 @@ from dq_embedder.quant import (
     QUANT_SCALE_MIN,
     QuantizedEmbedding,
     QuantizedLinear,
+    cached_eval_quantization,
     clamp_quant_scale_updates,
     compute_mse_optimal_block_scales,
     fake_quantize_kquant_groups,
@@ -173,3 +174,68 @@ def test_propagate_nonzero_ste_gradients_on_default_mse_initialized_embedding() 
     assert embedding.group_scales.grad is not None
     assert float(embedding.weight.grad.abs().sum().item()) > 0.0
     assert float(embedding.group_scales.grad.abs().sum().item()) > 0.0
+
+
+def test_cached_eval_quantization_exact_output_parity_and_finally_cleanup() -> None:
+    class _CompositeQuantModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = QuantizedEmbedding(48, 256, scheme="Q4_K")
+            self.norm = nn.LayerNorm(256)
+            self.q4_proj = QuantizedLinear(256, 256, scheme="Q4_K")
+            self.q3_proj = QuantizedLinear(256, 256, scheme="Q3_K")
+            self.q2_proj = QuantizedLinear(256, 64, scheme="Q2_K")
+
+        def forward(self, token_ids: torch.Tensor) -> torch.Tensor:
+            x = self.norm(self.emb(token_ids))
+            x = torch.relu(self.q4_proj(x))
+            x = torch.relu(self.q3_proj(x))
+            return self.q2_proj(x)
+
+    torch.manual_seed(202612)
+    model = _CompositeQuantModel()
+    token_ids_a = torch.tensor([[1, 7, 19, 33], [2, 11, 25, 47]], dtype=torch.long)
+    token_ids_b = torch.tensor([[0, 5, 14, 28], [3, 9, 31, 44]], dtype=torch.long)
+
+    # 1. train() 상태에서 cached_eval_quantization 진입 시 즉시 RuntimeError 차단
+    model.train()
+    with pytest.raises(RuntimeError, match="training"):
+        with cached_eval_quantization(model):
+            pass
+
+    # 2. eval() 모드에서 캐시 미사용 출력과 캐시 사용 출력 텐서가 수치적으로 완전 일치(torch.equal)해야 한다.
+    model.eval()
+    with torch.no_grad():
+        uncached_a = model(token_ids_a)
+        uncached_b = model(token_ids_b)
+
+    quant_mods = [m for m in model.modules() if isinstance(m, (QuantizedLinear, QuantizedEmbedding))]
+    assert all(not m.has_eval_quantization_cache for m in quant_mods)
+
+    with cached_eval_quantization(model):
+        assert all(m.has_eval_quantization_cache for m in quant_mods)
+        with torch.no_grad():
+            cached_a = model(token_ids_a)
+            # 중첩 진입(re-entrant) 시에도 내부 컨텍스트 종료가 외부 캐시를 조기 해제하지 않아야 한다.
+            with cached_eval_quantization(model):
+                cached_b = model(token_ids_b)
+            assert all(m.has_eval_quantization_cache for m in quant_mods)
+
+    assert torch.equal(cached_a, uncached_a)
+    assert torch.equal(cached_b, uncached_b)
+    assert all(not m.has_eval_quantization_cache for m in quant_mods)
+
+    # 3. 컨텍스트 내부 예외 발생 시에도 finally에서 캐시가 100% 해제되고 이후 학습 STE가 정상 동작해야 한다.
+    with pytest.raises(ValueError, match="boom"):
+        with cached_eval_quantization(model):
+            assert all(m.has_eval_quantization_cache for m in quant_mods)
+            raise ValueError("boom")
+
+    assert all(not m.has_eval_quantization_cache for m in quant_mods)
+
+    model.train()
+    loss = model(token_ids_a).pow(2).mean()
+    loss.backward()
+    assert model.q3_proj.group_scales is not None
+    assert model.q3_proj.group_scales.grad is not None
+    assert float(model.q3_proj.group_scales.grad.abs().sum().item()) > 0.0

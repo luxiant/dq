@@ -1,6 +1,6 @@
 # DQ-embedder 설계 정본 (Architecture & Design Decisions)
 
-이 문서는 `DQ-embedder` 프로젝트의 확정 설계 결정(`D-001` ~ `D-010`)과 단계별 검증 실측 기록을 관리하는 단일 정본(Single Source of Truth)이다.
+이 문서는 `DQ-embedder` 프로젝트의 확정 설계 결정(`D-001` ~ `D-011`)과 단계별 검증 실측 기록을 관리하는 단일 정본(Single Source of Truth)이다.
 모든 `.agents/rules/` 규율 문서, `formal/` 순수 Lean 4 명세 및 `dq_oracle` JSON Reference Oracle, 그리고 후속 Python 구현은 본 문서를 기준으로 동기화한다.
 
 ---
@@ -165,6 +165,34 @@ Phase 1-C 학생 혼합 K-Quant QAT 학습 및 평가는 `D-003`·`D-004`·`D-00
 
 ---
 
+## D-011: Phase 2 MIRACL 16개 언어 확장, `de`/`yo` 봉인 평가, L4 BF16 및 평가 가속
+
+Phase 1-C CJK 시범 학습 및 `ko` Full-Corpus Go 판정을 바탕으로, Phase 2 다국어 확장 파이프라인을 아래와 같이 확정한다.
+
+- **학습 및 봉인 평가 언어 분리 (Fail-Loud 격리):**
+  - **학습 언어 16개 (`languages`):** `ar, bn, en, es, fa, fi, fr, hi, id, ja, ko, ru, sw, te, th, zh` (`train` + `dev` 스플릿).
+  - **봉인 미학습 평가 언어 2개 (`heldout_eval_languages`, `dev` 전용):** `de`, `yo` (MIRACL에 `train` 스플릿이 없는 미학습 평가 언어).
+  - `languages`와 `heldout_eval_languages` 사이에 교집합이 존재하면 설정 로드 즉시 `ValueError`로 Fail-Loud 차단하며, `de`/`yo`는 오프라인 2교사 추출(`teacher_extract`), 코퍼스 Z-점수 통계(`compute_corpus_score_stats`), QAT 학습 배치 구성에서 완벽히 차단·제외한다.
+- **기존 CJK 산출물 무손실 재사용 및 증분 커밋:**
+  - 기존 Phase 1-A CJK(`ko`, `ja`, `zh`) 정규화 JSONL과 Phase 1-B 48개 교사 샤드를 그대로 재사용하고, 신규 13개 학습 언어(`train`+`dev`)와 봉인 2개 언어(`de`, `yo` `dev`-only)만 증분 전처리·추출한다.
+  - 전처리(`miracl_fetch`)는 언어 완료마다 `prep_manifest.json`을 원자적으로 증분 커밋하여 `en`(66개 분할) 등 대용량 언어 처리 중 세션 중단 시에도 기완료 언어를 보존·스킵한다.
+  - 오프라인 추출(`teacher_extract`)은 기존 완료된 CJK 48개 샤드를 체크섬 대조 후 재계산 없이 스킵하되, `extract_manifest.json`에는 스킵된 기존 샤드와 새로 추출된 13개 언어 샤드가 모두 합쳐져 원자적으로 기록되도록 보장한다.
+- **L4 네이티브 BF16 학습 및 체크포인트 격리:**
+  - NVIDIA L4 네이티브 `amp_dtype = "bf16"`을 사용한다(`GradScaler(enabled=False)` 비활성; 단, `D-003`·`D-004`·`D-006`·`D-010`에 따라 최종 채점·4항 손실 HPS 경계, 정규화 레이어, 양자화 스케일, FP32 마스터 가중치 및 옵티마이저 상태는 모두 **FP32**를 유지한다).
+  - Phase 1 CJK 체크포인트에서 이어 학습하지 않고 원본 `Alibaba-NLP/gte-multilingual-base` FP 가중치에서 신규 시작하며, 체크포인트 디렉토리는 `/content/drive/MyDrive/analytics/dq/checkpoints_phase2` 및 접두사 `checkpoint_prefix = "phase2c"`로 격리해 Phase 1 산출물을 보호한다.
+- **Phase 2 배치 및 학습 스케줄:**
+  - `effective_batch_size = 64` (`GradCache` `micro_batch_size = 4 × 16` 청크, 단일 언어 배치, 다항 샘플링 `alpha = 0.5`).
+  - 기본 `epochs = 2` (10스텝 드라이런 실측 시간·예산에 따라 3에폭 상향 가능), `merge_last_k_epochs = 2`, `save_every_steps = 100`, `lambda_ad = 0.5` (드라이런 Gate 3 그래디언트 비율 재검증).
+- **Judged-Pool 분리 리포트 및 Full-Corpus 평가 가속:**
+  - Judged-Pool 평가는 `seen_languages`(16개 학습 언어)와 `heldout_eval_languages`(`de`, `yo`) 각각의 Macro nDCG@10·MRR@10 및 기준선 대비 Paired Bootstrap 95% CI를 분리 산출·표기한다.
+  - Full-Corpus 평가 범위는 3,289만 패시지 `en`을 제외하고 다문자 대표 4개 언어 **`ko, ar, hi, sw`**에 대해 **`1_fp16_original` vs. `4_qat_merged_recalibrated` 2종**만 비교 평가한다.
+  - 평가 가속 패치(FP32 HPS 불변 유지):
+    1. `eval()` 추론 전용 가짜 양자화 가중치 캐싱 컨텍스트(`cached_eval_quantization(model)`)로 매 배치 `G = 32` 블록 양자화 반복을 제거하고 컨텍스트 종료(`finally`) 시 캐시를 즉시 해제한다.
+    2. 고정 배치 크기 `full_corpus_eval_batch_size = 256`과 스트리밍 청크(4,096~8,192 패시지) 내부 텍스트 길이 순 정렬 인코딩 → 원래 문서 ID 역매핑으로 패딩 연산 낭비를 줄인다(최종 `[CLS]` L2 정규화 및 코사인 유사도는 `torch.float32` HPS 엄수).
+    3. 언어당 원시 `docs-*.jsonl.gz` 분할을 **1회만 다운로드·로컬 캐싱**해 평가 대상 모델들이 공유 재사용한 뒤 해당 언어 평가 완료 즉시 삭제하며, 언어 1개가 끝날 때마다 중간 평가 리포트를 Google Drive에 원자적 저장해 재실행 시 완료 언어 자동 스킵을 지원한다.
+
+---
+
 ## 검증 실측 기록 (Verification Records)
 
 ### Phase 0 CPU 전체 단위·차분 검증 실측 결과
@@ -194,3 +222,20 @@ Phase 1-C 학생 혼합 K-Quant QAT 학습 및 평가는 `D-003`·`D-004`·`D-00
 - **영구 산출물 경로:**
   - 매니페스트: `/content/drive/MyDrive/analytics/dq/shards/extract_manifest.json`
   - 실측 리포트: `/content/drive/MyDrive/analytics/dq/logs/phase1b_full_extract_report.json`
+
+### Phase 1-C Colab L4 혼합 K-Quant QAT 본 학습 및 FP32 HPS 최종 평가 실측 결과
+
+- **본 학습 실측 (NVIDIA L4 `22.03 GB` VRAM, `amp_dtype = fp16`, `lambda_ad = 0.5`):**
+  - **완주 지표:** 3에폭 총 **534스텝** 완주, 총 소요 시간 **`7,693.01s`** (`2.14`시간), 스킵 스텝 **`0`건**, `final_grad_scaler_scale = 8192.0`.
+  - **체크포인트 산출물 (`/content/drive/MyDrive/analytics/dq/checkpoints/`):** `phase1c_epoch_1.pt`, `phase1c_epoch_2.pt`, `phase1c_epoch_3.pt` 및 후반 에폭 `FP32MasterState` 병합 + `G = 32` MSE 스케일 재보정 체크포인트 `phase1c_merged_recalibrated.pt`.
+- **최종 FP32 HPS 4종 비교 실측 결과 (Go 판정):**
+  - **MIRACL CJK Dev Judged-Pool (총 1,466질의: `ko 213`, `ja 860`, `zh 393`):**
+    1. `1_fp16_original` (기준선): Macro nDCG@10 **`0.8096`** (`ko 0.7866` / `ja 0.8261` / `zh 0.8161`), Macro MRR@10 **`0.7947`**
+    2. `2_ptq_step0_mse` (0-step MSE 초기화 PTQ): Macro nDCG@10 **`0.8025`** (Paired Bootstrap 95% CI: `-0.0077 [-0.0134, -0.0018]`)
+    3. `3_qat_final_epoch` (3에폭 최종 QAT): Macro nDCG@10 **`0.8263`** (Paired Bootstrap 95% CI: `+0.0182 [+0.0122, +0.0240]`)
+    4. **`4_qat_merged_recalibrated` (`FP32MasterState` 병합 + MSE 재보정): Macro nDCG@10 `0.8289`** (`ko 0.8029` / `ja 0.8480` / `zh 0.8357`), Macro MRR@10 **`0.8146`**, Paired Bootstrap 95% CI **`+0.0204 [+0.0141, +0.0267]`**
+  - **`ko` Full-Corpus 검색 평가 (1,486,752 패시지, 213질의, Top-100 Streaming FP32 HPS):**
+    1. `1_fp16_original`: nDCG@10 **`0.6277`**, MRR@10 **`0.7047`**
+    2. `2_ptq_step0_mse`: nDCG@10 **`0.6125`**, MRR@10 **`0.6951`**
+    3. `3_qat_final_epoch`: nDCG@10 **`0.6374`**, MRR@10 **`0.6950`**
+    4. **`4_qat_merged_recalibrated`: nDCG@10 `0.6399`** (원본 FP16 대비 **`+0.0122`** 향상), MRR@10 **`0.6962`**

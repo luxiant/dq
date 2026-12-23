@@ -680,10 +680,10 @@ class FrozenSelfTeacher:
 
         if self.device.type == "cuda" and amp_dtype == "fp16":
             target_dtype = torch.float16
-        elif amp_dtype == "bf16":
+        elif self.device.type == "cuda" and amp_dtype == "bf16":
             target_dtype = torch.bfloat16
         else:
-            target_dtype = torch.float16 if (amp_dtype == "fp16" and self.device.type == "cuda") else torch.float32
+            target_dtype = torch.float32
 
         self.backbone = backbone.eval().to(device=self.device, dtype=target_dtype)
         for param in self.backbone.parameters():
@@ -763,7 +763,11 @@ def maybe_create_frozen_self_teacher(
     teacher_dtype = (
         torch.float16
         if (resolved_device.type == "cuda" and amp_dtype == "fp16")
-        else (torch.bfloat16 if amp_dtype == "bf16" else torch.float32)
+        else (
+            torch.bfloat16
+            if (resolved_device.type == "cuda" and amp_dtype == "bf16")
+            else torch.float32
+        )
     )
     backbone = (
         backbone_factory()

@@ -519,11 +519,15 @@ def _stream_corpus_shards_one_by_one(
     max_corrupt_row_ratio: float,
     should_cleanup_raw: bool,
     sleep_fn: Callable[[float], None],
+    progress_fn: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, str], int, int]:
     """분할 `.jsonl.gz` 파일을 한 번에 하나씩만 내려받아 스트리밍 필터링 후 즉시 삭제한다."""
     matched_docs: dict[str, str] = {}
     total_corpus_rows = 0
     skipped_corpus_rows = 0
+    total_parts = len(corpus_remote_shards)
+    required_total = len(required_doc_ids)
+    stream_started = time.perf_counter()
 
     for shard_index, remote_shard in enumerate(corpus_remote_shards):
         shard_temp_dir = Path(
@@ -555,6 +559,14 @@ def _stream_corpus_shards_one_by_one(
             if shard_counters:
                 total_corpus_rows += shard_counters[0]
                 skipped_corpus_rows += shard_counters[1]
+
+            if progress_fn is not None:
+                elapsed = time.perf_counter() - stream_started
+                progress_fn(
+                    f"[{lang}] part {shard_index + 1}/{total_parts} ({Path(remote_shard).name}), "
+                    f"matched {len(matched_docs)}/{required_total} docs, "
+                    f"rows={total_corpus_rows}, elapsed={elapsed:.1f}s"
+                )
         finally:
             if should_cleanup_raw:
                 if local_shard_path is not None and local_shard_path.exists():
@@ -570,18 +582,50 @@ def _remove_dir_if_empty(directory: Path) -> None:
         directory.rmdir()
 
 
+def _default_prep_progress_log(message: str) -> None:
+    print(message, flush=True)
+
+
 def run_miracl_prep(
     config: Phase1Config,
     *,
+    heldout_eval_languages: Sequence[str] | None = None,
     force_overwrite: bool = False,
     list_files_fn: RepoFileLister | None = None,
     download_file_fn: RepoFileDownloader | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    progress_fn: Callable[[str], None] | None = _default_prep_progress_log,
     hf_token: str | None = None,
 ) -> PrepRunSummary:
-    """`Phase1Config`에 정의된 대상 언어·스플릿의 MIRACL 정규화 JSONL과 `prep_manifest.json`을 생성한다."""
+    """`Phase1Config`에 정의된 학습 언어(`splits`)와 봉인 평가 언어(`dev`-only)의 정규화 JSONL을 증분 생성한다."""
     if not is_allowed_dataset(config.data.dataset_name):
         raise ValueError(f"Disallowed dataset {config.data.dataset_name!r}: only 'miracl' is permitted")
+
+    resolved_heldout = tuple(
+        config.data.heldout_eval_languages
+        if heldout_eval_languages is None
+        else heldout_eval_languages
+    )
+    if len(set(resolved_heldout)) != len(resolved_heldout):
+        raise ValueError("heldout_eval_languages must not contain duplicate language codes")
+    overlap_langs = sorted(set(config.data.languages) & set(resolved_heldout))
+    if overlap_langs:
+        raise ValueError(
+            f"heldout_eval_languages must be disjoint from training languages (D-011), "
+            f"overlap: {overlap_langs}"
+        )
+    if resolved_heldout and "dev" not in config.miracl_prep.splits:
+        raise ValueError(
+            "[miracl_prep].splits must include 'dev' when heldout_eval_languages is non-empty"
+        )
+
+    language_split_plan: list[tuple[str, tuple[str, ...]]] = [
+        (lang, config.miracl_prep.splits) for lang in config.data.languages
+    ]
+    for heldout_lang in resolved_heldout:
+        if not isinstance(heldout_lang, str) or not heldout_lang.strip():
+            raise ValueError(f"Invalid heldout language code: {heldout_lang!r}")
+        language_split_plan.append((heldout_lang, ("dev",)))
 
     prepared_dir = Path(config.paths.prepared_dir)
     prepared_dir.mkdir(parents=True, exist_ok=True)
@@ -631,7 +675,7 @@ def run_miracl_prep(
     tmp_root = Path(config.paths.tmp_dir)
     should_cleanup_raw = config.miracl_prep.cleanup_raw_corpus_after_filter
 
-    for lang in config.data.languages:
+    for lang, target_splits in language_split_plan:
         raw_lang_entries = entries_by_lang.get(lang)
         lang_entries: dict[str, object] = (
             dict(raw_lang_entries) if isinstance(raw_lang_entries, Mapping) else {}
@@ -640,7 +684,7 @@ def run_miracl_prep(
         pending_splits: list[str] = []
         skipped_by_split: dict[str, SplitPrepSummary] = {}
 
-        for split in config.miracl_prep.splits:
+        for split in target_splits:
             output_path = prepared_dir / f"{split}_{lang}.jsonl"
             existing_entry = lang_entries.get(split)
             typed_entry = existing_entry if isinstance(existing_entry, Mapping) else None
@@ -656,7 +700,11 @@ def run_miracl_prep(
                 pending_splits.append(split)
 
         if not pending_splits:
-            for split in config.miracl_prep.splits:
+            if progress_fn is not None:
+                progress_fn(
+                    f"[{lang}] SKIPPED (checksum-verified splits: {', '.join(target_splits)})"
+                )
+            for split in target_splits:
                 summaries.append(skipped_by_split[split])
             continue
 
@@ -706,6 +754,7 @@ def run_miracl_prep(
                 max_corrupt_row_ratio=config.data.max_corrupt_row_ratio,
                 should_cleanup_raw=should_cleanup_raw,
                 sleep_fn=sleep_fn,
+                progress_fn=progress_fn,
             )
         finally:
             if should_cleanup_raw:
@@ -784,10 +833,6 @@ def run_miracl_prep(
                 "sha256": sha256_hex,
             }
             lang_entries[loaded_split.split] = entry_dict
-            entries_by_lang[lang] = lang_entries
-            manifest_payload["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
-            save_prep_manifest_atomic(manifest_payload, manifest_path)
-
             prepared_by_split[loaded_split.split] = _summary_from_manifest_entry(
                 lang,
                 loaded_split.split,
@@ -795,7 +840,16 @@ def run_miracl_prep(
                 is_skipped=False,
             )
 
-        for split in config.miracl_prep.splits:
+        entries_by_lang[lang] = lang_entries
+        manifest_payload["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+        save_prep_manifest_atomic(manifest_payload, manifest_path)
+        if progress_fn is not None:
+            split_desc = ", ".join(
+                f"{sp}={prepared_by_split[sp].query_count}q" for sp in pending_splits
+            )
+            progress_fn(f"[{lang}] COMMITTED to {manifest_path.name} ({split_desc})")
+
+        for split in target_splits:
             if split in skipped_by_split:
                 summaries.append(skipped_by_split[split])
             else:

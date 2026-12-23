@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import re
 import tomllib
 
 SUBBLOCK_SIZE_DEFAULT: int = 32
@@ -22,6 +23,19 @@ ALLOWED_MIRACL_SPLITS: frozenset[str] = frozenset({"train", "dev", "test-a", "te
 VALID_QUANT_SCHEMES: frozenset[str] = frozenset({"FP32", "Q4_K", "Q3_K", "Q2_K"})
 VALID_AMP_DTYPES: frozenset[str] = frozenset({"fp16", "bf16", "fp32"})
 VALID_ATTN_IMPLEMENTATIONS: frozenset[str] = frozenset({"sdpa", "eager", "flash_attention_2"})
+VALID_EVAL_MODEL_LABELS: frozenset[str] = frozenset({
+    "1_fp16_original",
+    "2_ptq_step0_mse",
+    "3_qat_final_epoch",
+    "4_qat_merged_recalibrated",
+})
+DEFAULT_FULL_CORPUS_EVAL_LANGUAGES: tuple[str, ...] = ("ko",)
+DEFAULT_FULL_CORPUS_EVAL_BATCH_SIZE: int = 256
+DEFAULT_FULL_CORPUS_EVAL_MODELS: tuple[str, ...] = (
+    "1_fp16_original",
+    "4_qat_merged_recalibrated",
+)
+_CHECKPOINT_PREFIX_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 _PHASE0_TOP_SECTIONS: frozenset[str] = frozenset({
     "model",
@@ -82,13 +96,16 @@ def _require_exact_keys(
     raw_section: Mapping[str, object],
     expected_keys: frozenset[str],
     section_label: str,
+    *,
+    optional_keys: frozenset[str] = frozenset(),
 ) -> None:
     """누락 키와 미지 키를 동시에 차단해 조용한 기본값 대체를 원천 방지한다."""
     present_keys = frozenset(raw_section.keys())
     missing_keys = sorted(expected_keys - present_keys)
     if missing_keys:
         raise ValueError(f"Missing required keys in {section_label}: {missing_keys}")
-    unknown_keys = sorted(present_keys - expected_keys)
+    allowed_keys = expected_keys | optional_keys
+    unknown_keys = sorted(present_keys - allowed_keys)
     if unknown_keys:
         raise ValueError(f"Unknown configuration keys in {section_label}: {unknown_keys}")
 
@@ -135,9 +152,11 @@ def _require_str_tuple(
     section: Mapping[str, object],
     key: str,
     section_label: str,
+    *,
+    allow_empty: bool = False,
 ) -> tuple[str, ...]:
     value = section[key]
-    if not isinstance(value, list) or not value:
+    if not isinstance(value, list) or (not value and not allow_empty):
         raise ValueError(f"{section_label}.{key} must be a non-empty list of strings")
     items: list[str] = []
     for item in value:
@@ -221,6 +240,7 @@ class DataConfig:
     shard_max_records: int
     stream_buffer_size: int
     max_corrupt_row_ratio: float
+    heldout_eval_languages: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -251,6 +271,7 @@ class TrainingConfig:
     dryrun_eval_queries: int = 100
     bootstrap_resamples: int = 1000
     student_max_seq_length: int = 512
+    checkpoint_prefix: str = "phase1c"
 
     @property
     def dryrun_steps(self) -> int:
@@ -263,6 +284,10 @@ class PathsConfig:
     shards_dir: str
     checkpoints_dir: str
     tmp_dir: str
+
+    @property
+    def data_prep_dir(self) -> str:
+        return self.prepared_dir
 
 
 @dataclass(frozen=True)
@@ -295,6 +320,14 @@ class RuntimeConfig:
     student_attn_implementation: str = "sdpa"
     phase1c_dryrun_report_filename: str = "phase1c_dryrun_report.json"
     full_corpus_top_k: int = 100
+    final_eval_report_filename: str = "phase1c_final_eval_report.json"
+    full_corpus_eval_languages: tuple[str, ...] = DEFAULT_FULL_CORPUS_EVAL_LANGUAGES
+    full_corpus_eval_batch_size: int = DEFAULT_FULL_CORPUS_EVAL_BATCH_SIZE
+    full_corpus_eval_models: tuple[str, ...] = DEFAULT_FULL_CORPUS_EVAL_MODELS
+
+    @property
+    def dryrun_report_filename(self) -> str:
+        return self.phase1c_dryrun_report_filename
 
 
 @dataclass(frozen=True)
@@ -312,6 +345,7 @@ class TeacherExtractConfig:
     attn_implementation: str
     extract_manifest_filename: str
     dry_run_report_filename: str
+    full_extract_report_filename: str = "phase1b_full_extract_report.json"
 
 
 @dataclass(frozen=True)
@@ -330,6 +364,9 @@ class Phase1Config(Phase0Config):
     miracl_prep: MiraclPrepConfig
     runtime: RuntimeConfig
     teacher_extract: TeacherExtractConfig
+
+
+Phase2Config = Phase1Config
 
 
 def _parse_model_section(raw_section: Mapping[str, object]) -> ModelConfig:
@@ -514,7 +551,18 @@ def _parse_data_section(raw_section: Mapping[str, object]) -> DataConfig:
         "stream_buffer_size",
         "max_corrupt_row_ratio",
     })
-    _require_exact_keys(raw_section, expected, "[data]")
+    optional = frozenset({"heldout_eval_languages"})
+    _require_exact_keys(raw_section, expected, "[data]", optional_keys=optional)
+    heldout_eval_languages = (
+        _require_str_tuple(
+            raw_section,
+            "heldout_eval_languages",
+            "[data]",
+            allow_empty=True,
+        )
+        if "heldout_eval_languages" in raw_section
+        else ()
+    )
     config = DataConfig(
         dataset_name=_require_str(raw_section, "dataset_name", "[data]"),
         languages=_require_str_tuple(raw_section, "languages", "[data]"),
@@ -525,6 +573,7 @@ def _parse_data_section(raw_section: Mapping[str, object]) -> DataConfig:
         shard_max_records=_require_int(raw_section, "shard_max_records", "[data]"),
         stream_buffer_size=_require_int(raw_section, "stream_buffer_size", "[data]"),
         max_corrupt_row_ratio=_require_float(raw_section, "max_corrupt_row_ratio", "[data]"),
+        heldout_eval_languages=heldout_eval_languages,
     )
     if not is_allowed_dataset(config.dataset_name):
         raise ValueError(
@@ -532,6 +581,16 @@ def _parse_data_section(raw_section: Mapping[str, object]) -> DataConfig:
         )
     if len(set(config.languages)) != len(config.languages):
         raise ValueError("[data].languages must not contain duplicate language codes")
+    if len(set(config.heldout_eval_languages)) != len(config.heldout_eval_languages):
+        raise ValueError(
+            "[data].heldout_eval_languages must not contain duplicate language codes"
+        )
+    overlap_langs = sorted(set(config.languages) & set(config.heldout_eval_languages))
+    if overlap_langs:
+        raise ValueError(
+            f"[data].heldout_eval_languages must be disjoint from [data].languages "
+            f"(Fail-Loud per D-011), overlap: {overlap_langs}"
+        )
     if config.multinomial_alpha <= 0.0:
         raise ValueError("[data].multinomial_alpha must be positive")
     if config.batch_size <= 0:
@@ -582,8 +641,14 @@ def _parse_training_section(
         "bootstrap_resamples",
         "student_max_seq_length",
     })
+    phase2_optional = frozenset({"checkpoint_prefix"}) if require_phase1c_keys else frozenset()
     expected = (base_expected | phase1c_extra) if require_phase1c_keys else base_expected
-    _require_exact_keys(raw_section, expected, "[training]")
+    _require_exact_keys(
+        raw_section,
+        expected,
+        "[training]",
+        optional_keys=phase2_optional,
+    )
 
     save_every_steps = (
         _require_int(raw_section, "save_every_steps", "[training]")
@@ -615,6 +680,16 @@ def _parse_training_section(
         if require_phase1c_keys
         else 512
     )
+    checkpoint_prefix = (
+        _require_str(raw_section, "checkpoint_prefix", "[training]")
+        if "checkpoint_prefix" in raw_section
+        else "phase1c"
+    )
+    if _CHECKPOINT_PREFIX_RE.match(checkpoint_prefix) is None:
+        raise ValueError(
+            f"[training].checkpoint_prefix must be a safe filename prefix without path separators, "
+            f"got {checkpoint_prefix!r}"
+        )
 
     config = TrainingConfig(
         seed=_require_int(raw_section, "seed", "[training]"),
@@ -653,6 +728,7 @@ def _parse_training_section(
         dryrun_eval_queries=dryrun_eval_queries,
         bootstrap_resamples=bootstrap_resamples,
         student_max_seq_length=student_max_seq_length,
+        checkpoint_prefix=checkpoint_prefix,
     )
     if config.epochs <= 0:
         raise ValueError(f"[training].epochs must be positive, got {config.epochs}")
@@ -717,10 +793,34 @@ def _parse_training_section(
 
 
 def _parse_paths_section(raw_section: Mapping[str, object]) -> PathsConfig:
-    expected = frozenset({"prepared_dir", "shards_dir", "checkpoints_dir", "tmp_dir"})
-    _require_exact_keys(raw_section, expected, "[paths]")
+    required_common = frozenset({"shards_dir", "checkpoints_dir", "tmp_dir"})
+    optional_prep = frozenset({"prepared_dir", "data_prep_dir"})
+    _require_exact_keys(
+        raw_section,
+        required_common,
+        "[paths]",
+        optional_keys=optional_prep,
+    )
+    has_prepared = "prepared_dir" in raw_section
+    has_data_prep = "data_prep_dir" in raw_section
+    if not has_prepared and not has_data_prep:
+        raise ValueError("Missing required keys in [paths]: ['prepared_dir']")
+    if has_prepared and has_data_prep:
+        prep_a = _require_str(raw_section, "prepared_dir", "[paths]")
+        prep_b = _require_str(raw_section, "data_prep_dir", "[paths]")
+        if prep_a != prep_b:
+            raise ValueError(
+                f"Conflicting [paths].prepared_dir ({prep_a!r}) and "
+                f"[paths].data_prep_dir ({prep_b!r})"
+            )
+        resolved_prep = prep_a
+    elif has_prepared:
+        resolved_prep = _require_str(raw_section, "prepared_dir", "[paths]")
+    else:
+        resolved_prep = _require_str(raw_section, "data_prep_dir", "[paths]")
+
     return PathsConfig(
-        prepared_dir=_require_str(raw_section, "prepared_dir", "[paths]"),
+        prepared_dir=resolved_prep,
         shards_dir=_require_str(raw_section, "shards_dir", "[paths]"),
         checkpoints_dir=_require_str(raw_section, "checkpoints_dir", "[paths]"),
         tmp_dir=_require_str(raw_section, "tmp_dir", "[paths]"),
@@ -805,10 +905,66 @@ def _parse_runtime_section(raw_section: Mapping[str, object]) -> RuntimeConfig:
         "bge_m3_sparse_weight",
         "bge_m3_colbert_weight",
         "student_attn_implementation",
-        "phase1c_dryrun_report_filename",
         "full_corpus_top_k",
     })
-    _require_exact_keys(raw_section, expected, "[runtime]")
+    optional = frozenset({
+        "phase1c_dryrun_report_filename",
+        "dryrun_report_filename",
+        "final_eval_report_filename",
+        "full_corpus_eval_languages",
+        "full_corpus_eval_batch_size",
+        "full_corpus_eval_models",
+    })
+    _require_exact_keys(raw_section, expected, "[runtime]", optional_keys=optional)
+
+    has_p1_dryrun = "phase1c_dryrun_report_filename" in raw_section
+    has_generic_dryrun = "dryrun_report_filename" in raw_section
+    if not has_p1_dryrun and not has_generic_dryrun:
+        raise ValueError(
+            "Missing required keys in [runtime]: ['dryrun_report_filename' or 'phase1c_dryrun_report_filename']"
+        )
+    if has_p1_dryrun and has_generic_dryrun:
+        dry_a = _require_str(raw_section, "phase1c_dryrun_report_filename", "[runtime]")
+        dry_b = _require_str(raw_section, "dryrun_report_filename", "[runtime]")
+        if dry_a != dry_b:
+            raise ValueError(
+                f"Conflicting [runtime].phase1c_dryrun_report_filename ({dry_a!r}) and "
+                f"[runtime].dryrun_report_filename ({dry_b!r})"
+            )
+        dryrun_report_filename = dry_a
+        dryrun_field_label = "[runtime].dryrun_report_filename"
+    elif has_p1_dryrun:
+        dryrun_report_filename = _require_str(
+            raw_section, "phase1c_dryrun_report_filename", "[runtime]"
+        )
+        dryrun_field_label = "[runtime].phase1c_dryrun_report_filename"
+    else:
+        dryrun_report_filename = _require_str(
+            raw_section, "dryrun_report_filename", "[runtime]"
+        )
+        dryrun_field_label = "[runtime].dryrun_report_filename"
+
+    final_eval_report_filename = (
+        _require_str(raw_section, "final_eval_report_filename", "[runtime]")
+        if "final_eval_report_filename" in raw_section
+        else "phase1c_final_eval_report.json"
+    )
+    full_corpus_eval_languages = (
+        _require_str_tuple(raw_section, "full_corpus_eval_languages", "[runtime]")
+        if "full_corpus_eval_languages" in raw_section
+        else DEFAULT_FULL_CORPUS_EVAL_LANGUAGES
+    )
+    full_corpus_eval_batch_size = (
+        _require_int(raw_section, "full_corpus_eval_batch_size", "[runtime]")
+        if "full_corpus_eval_batch_size" in raw_section
+        else DEFAULT_FULL_CORPUS_EVAL_BATCH_SIZE
+    )
+    full_corpus_eval_models = (
+        _require_str_tuple(raw_section, "full_corpus_eval_models", "[runtime]")
+        if "full_corpus_eval_models" in raw_section
+        else DEFAULT_FULL_CORPUS_EVAL_MODELS
+    )
+
     config = RuntimeConfig(
         amp_dtype=_require_str(raw_section, "amp_dtype", "[runtime]"),
         prefer_gpu=_require_str(raw_section, "prefer_gpu", "[runtime]"),
@@ -822,10 +978,12 @@ def _parse_runtime_section(raw_section: Mapping[str, object]) -> RuntimeConfig:
         student_attn_implementation=_require_str(
             raw_section, "student_attn_implementation", "[runtime]"
         ),
-        phase1c_dryrun_report_filename=_require_str(
-            raw_section, "phase1c_dryrun_report_filename", "[runtime]"
-        ),
+        phase1c_dryrun_report_filename=dryrun_report_filename,
         full_corpus_top_k=_require_int(raw_section, "full_corpus_top_k", "[runtime]"),
+        final_eval_report_filename=final_eval_report_filename,
+        full_corpus_eval_languages=full_corpus_eval_languages,
+        full_corpus_eval_batch_size=full_corpus_eval_batch_size,
+        full_corpus_eval_models=full_corpus_eval_models,
     )
     if config.amp_dtype not in VALID_AMP_DTYPES:
         raise ValueError(
@@ -853,12 +1011,29 @@ def _parse_runtime_section(raw_section: Mapping[str, object]) -> RuntimeConfig:
             f"[runtime].student_attn_implementation must be one of "
             f"{sorted(VALID_ATTN_IMPLEMENTATIONS)}, got {config.student_attn_implementation!r}"
         )
+    _validate_json_basename(config.phase1c_dryrun_report_filename, dryrun_field_label)
     _validate_json_basename(
-        config.phase1c_dryrun_report_filename, "[runtime].phase1c_dryrun_report_filename"
+        config.final_eval_report_filename, "[runtime].final_eval_report_filename"
     )
     if config.full_corpus_top_k < 10:
         raise ValueError(
             f"[runtime].full_corpus_top_k must be >= 10 for @10 metrics, got {config.full_corpus_top_k}"
+        )
+    if len(set(config.full_corpus_eval_languages)) != len(config.full_corpus_eval_languages):
+        raise ValueError("[runtime].full_corpus_eval_languages must not contain duplicates")
+    if config.full_corpus_eval_batch_size <= 0:
+        raise ValueError(
+            f"[runtime].full_corpus_eval_batch_size must be positive, got {config.full_corpus_eval_batch_size}"
+        )
+    if len(set(config.full_corpus_eval_models)) != len(config.full_corpus_eval_models):
+        raise ValueError("[runtime].full_corpus_eval_models must not contain duplicates")
+    unknown_eval_models = [
+        label for label in config.full_corpus_eval_models if label not in VALID_EVAL_MODEL_LABELS
+    ]
+    if unknown_eval_models:
+        raise ValueError(
+            f"[runtime].full_corpus_eval_models contains unsupported model labels {unknown_eval_models}; "
+            f"allowed: {sorted(VALID_EVAL_MODEL_LABELS)}"
         )
     return config
 
@@ -879,7 +1054,13 @@ def _parse_teacher_extract_section(raw_section: Mapping[str, object]) -> Teacher
         "extract_manifest_filename",
         "dry_run_report_filename",
     })
-    _require_exact_keys(raw_section, expected, "[teacher_extract]")
+    optional = frozenset({"full_extract_report_filename"})
+    _require_exact_keys(raw_section, expected, "[teacher_extract]", optional_keys=optional)
+    full_extract_report_filename = (
+        _require_str(raw_section, "full_extract_report_filename", "[teacher_extract]")
+        if "full_extract_report_filename" in raw_section
+        else "phase1b_full_extract_report.json"
+    )
     config = TeacherExtractConfig(
         extract_split=_require_str(raw_section, "extract_split", "[teacher_extract]"),
         qwen_model_id=_require_str(raw_section, "qwen_model_id", "[teacher_extract]"),
@@ -906,6 +1087,7 @@ def _parse_teacher_extract_section(raw_section: Mapping[str, object]) -> Teacher
         dry_run_report_filename=_require_str(
             raw_section, "dry_run_report_filename", "[teacher_extract]"
         ),
+        full_extract_report_filename=full_extract_report_filename,
     )
     if config.extract_split != "train":
         raise ValueError(
@@ -937,6 +1119,9 @@ def _parse_teacher_extract_section(raw_section: Mapping[str, object]) -> Teacher
     )
     _validate_json_basename(
         config.dry_run_report_filename, "[teacher_extract].dry_run_report_filename"
+    )
+    _validate_json_basename(
+        config.full_extract_report_filename, "[teacher_extract].full_extract_report_filename"
     )
     return config
 
@@ -1043,6 +1228,20 @@ def parse_phase1_config(raw_config: Mapping[str, object]) -> Phase1Config:
             f"[runtime] BGE-M3 weights ({list(runtime_bge_weights)})"
         )
 
+    known_eval_pool = frozenset(base.data.languages) | frozenset(base.data.heldout_eval_languages)
+    unprepared_full_corpus_langs = [
+        lang for lang in runtime.full_corpus_eval_languages if lang not in known_eval_pool
+    ]
+    if unprepared_full_corpus_langs:
+        raise ValueError(
+            f"[runtime].full_corpus_eval_languages contains languages outside "
+            f"languages | heldout_eval_languages: {unprepared_full_corpus_langs}"
+        )
+    if base.data.heldout_eval_languages and "dev" not in miracl_prep.splits:
+        raise ValueError(
+            "[miracl_prep].splits must include 'dev' when [data].heldout_eval_languages is non-empty"
+        )
+
     return Phase1Config(
         model=base.model,
         quantization=base.quantization,
@@ -1079,10 +1278,20 @@ def load_phase0_config(config_path: str | Path) -> Phase0Config:
 
 
 def load_phase1_config(config_path: str | Path) -> Phase1Config:
-    """Phase 1 TOML 설정 파일을 읽어 검증된 `Phase1Config`를 반환한다."""
+    """Phase 1 / Phase 2 TOML 설정 파일을 읽어 검증된 `Phase1Config`를 반환한다."""
     return parse_phase1_config(_read_toml_mapping(config_path))
 
 
+def parse_phase2_config(raw_config: Mapping[str, object]) -> Phase2Config:
+    """Phase 2 다국어 TOML 매핑을 엄격히 검증해 `Phase2Config`를 반환한다."""
+    return parse_phase1_config(raw_config)
+
+
+def load_phase2_config(config_path: str | Path) -> Phase2Config:
+    """`configs/phase2_multilingual.toml`을 읽어 검증된 `Phase2Config`를 반환한다."""
+    return parse_phase2_config(_read_toml_mapping(config_path))
+
+
 def load_config(config_path: str | Path) -> Phase0Config | Phase1Config:
-    """`phase0_default.toml` 또는 `phase1_cjk.toml`을 읽어 엄격히 검증된 설정 객체를 반환한다."""
+    """`phase0_default.toml`, `phase1_cjk.toml`, `phase2_multilingual.toml`을 읽어 검증된 설정 객체를 반환한다."""
     return parse_config(_read_toml_mapping(config_path))

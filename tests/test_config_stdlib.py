@@ -10,20 +10,24 @@ import unittest
 from dq_embedder.config import (
     Phase0Config,
     Phase1Config,
+    Phase2Config,
     is_allowed_dataset,
     is_superblock_aligned,
     load_config,
     load_phase0_config,
     load_phase1_config,
+    load_phase2_config,
     parse_config,
     parse_phase0_config,
     parse_phase1_config,
+    parse_phase2_config,
     validate_superblock_dim,
 )
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH: Path = REPO_ROOT / "configs" / "phase0_default.toml"
 PHASE1_CJK_CONFIG_PATH: Path = REPO_ROOT / "configs" / "phase1_cjk.toml"
+PHASE2_MULTILINGUAL_CONFIG_PATH: Path = REPO_ROOT / "configs" / "phase2_multilingual.toml"
 
 
 class Phase0AndPhase1ConfigStdlibTests(unittest.TestCase):
@@ -294,6 +298,123 @@ class Phase0AndPhase1ConfigStdlibTests(unittest.TestCase):
         raw_dev_extract["teacher_extract"] = dev_extract_sec
         with self.assertRaisesRegex(ValueError, "extract_split"):
             parse_phase1_config(raw_dev_extract)
+
+    def _load_raw_phase2_dict(self) -> dict[str, object]:
+        with PHASE2_MULTILINGUAL_CONFIG_PATH.open("rb") as stream:
+            return tomllib.load(stream)
+
+    def test_load_phase2_multilingual_config_d011_schema(self) -> None:
+        phase2_cfg = load_phase2_config(PHASE2_MULTILINGUAL_CONFIG_PATH)
+        self.assertIsInstance(phase2_cfg, Phase2Config)
+        self.assertIsInstance(phase2_cfg, Phase1Config)
+
+        expected_16_langs = (
+            "ar", "bn", "en", "es", "fa", "fi", "fr", "hi",
+            "id", "ja", "ko", "ru", "sw", "te", "th", "zh",
+        )
+        self.assertEqual(phase2_cfg.data.languages, expected_16_langs)
+        self.assertEqual(len(phase2_cfg.data.languages), 16)
+        self.assertEqual(phase2_cfg.data.heldout_eval_languages, ("de", "yo"))
+        self.assertEqual(phase2_cfg.data.batch_size, 64)
+        self.assertEqual(phase2_cfg.data.num_shards, 16)
+
+        self.assertEqual(phase2_cfg.runtime.amp_dtype, "bf16")
+        self.assertEqual(phase2_cfg.training.effective_batch_size, 64)
+        self.assertEqual(phase2_cfg.training.micro_batch_size, 4)
+        self.assertEqual(phase2_cfg.training.epochs, 2)
+        self.assertEqual(phase2_cfg.training.merge_last_k_epochs, 2)
+        self.assertEqual(phase2_cfg.training.save_every_steps, 100)
+        self.assertEqual(phase2_cfg.training.checkpoint_prefix, "phase2c")
+        self.assertAlmostEqual(phase2_cfg.loss.lambda_ad, 0.5)
+
+        self.assertEqual(
+            phase2_cfg.paths.prepared_dir,
+            "/content/drive/MyDrive/analytics/dq/data/miracl_prep",
+        )
+        self.assertEqual(
+            phase2_cfg.paths.data_prep_dir,
+            "/content/drive/MyDrive/analytics/dq/data/miracl_prep",
+        )
+        self.assertEqual(
+            phase2_cfg.paths.shards_dir,
+            "/content/drive/MyDrive/analytics/dq/shards",
+        )
+        self.assertEqual(
+            phase2_cfg.paths.checkpoints_dir,
+            "/content/drive/MyDrive/analytics/dq/checkpoints_phase2",
+        )
+        self.assertEqual(
+            phase2_cfg.storage.logs_dir,
+            "/content/drive/MyDrive/analytics/dq/logs",
+        )
+
+        self.assertEqual(
+            phase2_cfg.teacher_extract.dry_run_report_filename,
+            "phase2b_dryrun_report.json",
+        )
+        self.assertEqual(
+            phase2_cfg.teacher_extract.full_extract_report_filename,
+            "phase2b_full_extract_report.json",
+        )
+        self.assertEqual(phase2_cfg.teacher_extract.bge_batch_size, 32)
+        self.assertEqual(phase2_cfg.teacher_extract.qwen_batch_size, 16)
+        self.assertEqual(phase2_cfg.teacher_extract.shard_size, 256)
+
+        self.assertEqual(
+            phase2_cfg.runtime.dryrun_report_filename,
+            "phase2c_dryrun_report.json",
+        )
+        self.assertEqual(
+            phase2_cfg.runtime.final_eval_report_filename,
+            "phase2c_final_eval_report.json",
+        )
+        self.assertEqual(
+            phase2_cfg.runtime.full_corpus_eval_languages,
+            ("ko", "ar", "hi", "sw"),
+        )
+        self.assertEqual(phase2_cfg.runtime.full_corpus_eval_batch_size, 256)
+        self.assertEqual(
+            phase2_cfg.runtime.full_corpus_eval_models,
+            ("1_fp16_original", "4_qat_merged_recalibrated"),
+        )
+
+        # 기존 Phase 1 설정 로드시 기본값이 무손실로 유지되는지 확인
+        phase1_cfg = load_phase1_config(PHASE1_CJK_CONFIG_PATH)
+        self.assertEqual(phase1_cfg.data.heldout_eval_languages, ())
+        self.assertEqual(phase1_cfg.training.checkpoint_prefix, "phase1c")
+        self.assertEqual(phase1_cfg.runtime.full_corpus_eval_languages, ("ko",))
+        self.assertEqual(phase1_cfg.runtime.full_corpus_eval_batch_size, 256)
+        self.assertEqual(load_config(PHASE2_MULTILINGUAL_CONFIG_PATH), phase2_cfg)
+
+    def test_reject_heldout_and_training_language_intersection_fail_loud(self) -> None:
+        for leaked_lang in ("de", "yo", "ko"):
+            raw_overlap = self._load_raw_phase2_dict()
+            data_sec = copy.deepcopy(raw_overlap["data"])
+            assert isinstance(data_sec, dict)
+            if leaked_lang in ("de", "yo"):
+                data_sec["languages"] = [*list(data_sec["languages"]), leaked_lang]  # type: ignore[arg-type]
+            else:
+                data_sec["heldout_eval_languages"] = ["de", "yo", "ko"]
+            raw_overlap["data"] = data_sec
+            with self.assertRaisesRegex(ValueError, "heldout_eval_languages"):
+                parse_phase2_config(raw_overlap)
+
+        # 미지 모델 라벨 및 경로 구분자가 섞인 checkpoint_prefix 차단 확인
+        raw_bad_model = self._load_raw_phase2_dict()
+        runtime_sec = copy.deepcopy(raw_bad_model["runtime"])
+        assert isinstance(runtime_sec, dict)
+        runtime_sec["full_corpus_eval_models"] = ["1_fp16_original", "9_unknown_model"]
+        raw_bad_model["runtime"] = runtime_sec
+        with self.assertRaisesRegex(ValueError, "full_corpus_eval_models"):
+            parse_phase2_config(raw_bad_model)
+
+        raw_bad_prefix = self._load_raw_phase2_dict()
+        train_sec = copy.deepcopy(raw_bad_prefix["training"])
+        assert isinstance(train_sec, dict)
+        train_sec["checkpoint_prefix"] = "../phase2c"
+        raw_bad_prefix["training"] = train_sec
+        with self.assertRaisesRegex(ValueError, "checkpoint_prefix"):
+            parse_phase2_config(raw_bad_prefix)
 
 
 if __name__ == "__main__":

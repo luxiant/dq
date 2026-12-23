@@ -14,6 +14,7 @@ from dq_embedder.eval_hps import (
     compute_ndcg_at_k,
     compute_paired_bootstrap_ci,
     compute_top_k_churn_and_retention,
+    format_multilingual_comparison_table,
 )
 from dq_embedder.student_qat import (
     classify_backbone_linear_path,
@@ -31,7 +32,8 @@ class EvalHpsAndPhase1CImportStdlibTests(unittest.TestCase):
         env["PYTHONPATH"] = str(SRC_DIR)
         code = (
             "import sys\n"
-            "for mod in ('eval_hps', 'student_qat', 'train_qat'):\n"
+            "for mod in ('config', 'cursor', 'data', 'eval_hps', 'miracl_fetch', "
+            "'schedule', 'student_qat', 'teacher_extract', 'train_qat'):\n"
             "    __import__(f'dq_embedder.{mod}')\n"
             "forbidden = {'torch', 'transformers', 'safetensors', 'huggingface_hub'} & set(sys.modules.keys())\n"
             "assert not forbidden, f'Forbidden external modules leaked: {forbidden}'\n"
@@ -140,6 +142,78 @@ class EvalHpsAndPhase1CImportStdlibTests(unittest.TestCase):
         )
         self.assertIsNone(classify_backbone_linear_path("pooler.dense", 12))
         self.assertIsNone(classify_backbone_linear_path("layers.12.self_attn.q_proj", 12))
+
+    def test_format_multilingual_comparison_table_separates_seen_and_heldout(self) -> None:
+        bundle = {
+            "judged_pool": {
+                "1_fp16_original": {
+                    "seen_languages": ["ko", "ar"],
+                    "heldout_eval_languages": ["de", "yo"],
+                    "seen_macro_ndcg_at_10": 0.7800,
+                    "seen_macro_mrr_at_10": 0.7600,
+                    "seen_ndcg_bootstrap_vs_baseline": None,
+                    "heldout_macro_ndcg_at_10": 0.7200,
+                    "heldout_macro_mrr_at_10": 0.7000,
+                    "heldout_ndcg_bootstrap_vs_baseline": None,
+                    "per_language": {
+                        "ko": {"ndcg_at_10": 0.79},
+                        "ar": {"ndcg_at_10": 0.77},
+                        "de": {"ndcg_at_10": 0.73},
+                        "yo": {"ndcg_at_10": 0.71},
+                    },
+                },
+                "4_qat_merged_recalibrated": {
+                    "seen_languages": ["ko", "ar"],
+                    "heldout_eval_languages": ["de", "yo"],
+                    "seen_macro_ndcg_at_10": 0.8050,
+                    "seen_macro_mrr_at_10": 0.7880,
+                    "seen_ndcg_bootstrap_vs_baseline": {
+                        "mean_diff": 0.025,
+                        "ci_lower": 0.015,
+                        "ci_upper": 0.035,
+                    },
+                    "heldout_macro_ndcg_at_10": 0.7380,
+                    "heldout_macro_mrr_at_10": 0.7190,
+                    "heldout_ndcg_bootstrap_vs_baseline": {
+                        "mean_diff": 0.018,
+                        "ci_lower": 0.004,
+                        "ci_upper": 0.031,
+                    },
+                    "per_language": {
+                        "ko": {"ndcg_at_10": 0.81},
+                        "ar": {"ndcg_at_10": 0.80},
+                        "de": {"ndcg_at_10": 0.75},
+                        "yo": {"ndcg_at_10": 0.726},
+                    },
+                },
+            },
+            "full_corpus": {
+                "ko": {
+                    "1_fp16_original": {
+                        "ndcg_at_10": 0.6277,
+                        "mrr_at_10": 0.7047,
+                        "total_streamed_docs": 1486752,
+                        "ndcg_bootstrap_vs_baseline": None,
+                    },
+                    "4_qat_merged_recalibrated": {
+                        "ndcg_at_10": 0.6399,
+                        "mrr_at_10": 0.6962,
+                        "total_streamed_docs": 1486752,
+                        "ndcg_bootstrap_vs_baseline": {
+                            "mean_diff": 0.0122,
+                            "ci_lower": 0.0031,
+                            "ci_upper": 0.0214,
+                        },
+                    },
+                }
+            },
+        }
+        rendered = format_multilingual_comparison_table(bundle)
+        self.assertIn("Seen nDCG", rendered)
+        self.assertIn("Heldout nDCG", rendered)
+        self.assertIn("HELDOUT", rendered)
+        self.assertIn("SEEN", rendered)
+        self.assertIn("Language: ko", rendered)
 
 
 if __name__ == "__main__":

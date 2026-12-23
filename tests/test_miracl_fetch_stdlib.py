@@ -508,6 +508,159 @@ class MiraclFetchStdlibTests(unittest.TestCase):
             self.assertFalse((prepared_dir / "prep_manifest.json").exists())
             self.assertEqual(list(local_tmp.rglob("docs-*.jsonl.gz")), [])
 
+    def test_dev_only_heldout_languages_and_incremental_per_language_atomic_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_root_str:
+            temp_root = Path(temp_root_str)
+            remote_src = temp_root / "remote_hub"
+            remote_src.mkdir()
+            prepared_dir = temp_root / "drive" / "data" / "miracl_prep"
+            local_tmp = temp_root / "local_tmp"
+
+            repo_listings, remote_tree = self._build_fake_remote_fixture(remote_src)
+            queries_repo = "miracl/miracl"
+            corpus_repo = "miracl/miracl-corpus"
+
+            # 1) ar (train + dev), en (train + dev, 2개 분할), de/yo (train 없음, dev-only!) 픽스처 추가
+            for lang in ("ar", "en"):
+                tr_t = remote_src / f"topics.miracl-v1.0-{lang}-train.tsv"
+                tr_t.write_text(f"{lang}_tr_1\t{lang} train query\n", encoding="utf-8")
+                tr_q = remote_src / f"qrels.miracl-v1.0-{lang}-train.tsv"
+                tr_q.write_text(f"{lang}_tr_1\t0\t{lang}_doc_1\t1\n", encoding="utf-8")
+                dv_t = remote_src / f"topics.miracl-v1.0-{lang}-dev.tsv"
+                dv_t.write_text(f"{lang}_dev_1\t{lang} dev query\n", encoding="utf-8")
+                dv_q = remote_src / f"qrels.miracl-v1.0-{lang}-dev.tsv"
+                dv_q.write_text(f"{lang}_dev_1\t0\t{lang}_doc_2\t1\n", encoding="utf-8")
+
+                for split_name, t_file, q_file in (("train", tr_t, tr_q), ("dev", dv_t, dv_q)):
+                    t_rel = f"miracl-v1.0-{lang}/topics/{t_file.name}"
+                    q_rel = f"miracl-v1.0-{lang}/qrels/{q_file.name}"
+                    repo_listings[queries_repo].extend([t_rel, q_rel])
+                    remote_tree[(queries_repo, t_rel)] = t_file
+                    remote_tree[(queries_repo, q_rel)] = q_file
+
+                part0 = remote_src / f"{lang}_docs-0.jsonl.gz"
+                with gzip.open(part0, mode="wt", encoding="utf-8") as gz0:
+                    gz0.write(json.dumps({"docid": f"{lang}_doc_1", "title": "T1", "text": "B1"}) + "\n")
+                part1 = remote_src / f"{lang}_docs-1.jsonl.gz"
+                with gzip.open(part1, mode="wt", encoding="utf-8") as gz1:
+                    gz1.write(json.dumps({"docid": f"{lang}_doc_2", "title": "T2", "text": "B2"}) + "\n")
+
+                for p_idx, p_file in enumerate((part0, part1)):
+                    c_rel = f"miracl-corpus-v1.0-{lang}/docs-{p_idx}.jsonl.gz"
+                    repo_listings[corpus_repo].append(c_rel)
+                    remote_tree[(corpus_repo, c_rel)] = p_file
+
+            # de, yo는 MIRACL과 동일하게 train 없이 dev만 등록한다.
+            for held_lang in ("de", "yo"):
+                dv_t = remote_src / f"topics.miracl-v1.0-{held_lang}-dev.tsv"
+                dv_t.write_text(f"{held_lang}_dev_1\t{held_lang} sealed dev query\n", encoding="utf-8")
+                dv_q = remote_src / f"qrels.miracl-v1.0-{held_lang}-dev.tsv"
+                dv_q.write_text(f"{held_lang}_dev_1\t0\t{held_lang}_doc_1\t1\n", encoding="utf-8")
+                t_rel = f"miracl-v1.0-{held_lang}/topics/{dv_t.name}"
+                q_rel = f"miracl-v1.0-{held_lang}/qrels/{dv_q.name}"
+                repo_listings[queries_repo].extend([t_rel, q_rel])
+                remote_tree[(queries_repo, t_rel)] = dv_t
+                remote_tree[(queries_repo, q_rel)] = dv_q
+
+                part0 = remote_src / f"{held_lang}_docs-0.jsonl.gz"
+                with gzip.open(part0, mode="wt", encoding="utf-8") as gz0:
+                    gz0.write(
+                        json.dumps({"docid": f"{held_lang}_doc_1", "title": "HT", "text": "HB"}) + "\n"
+                    )
+                c_rel = f"miracl-corpus-v1.0-{held_lang}/docs-0.jsonl.gz"
+                repo_listings[corpus_repo].append(c_rel)
+                remote_tree[(corpus_repo, c_rel)] = part0
+
+            # 2) 먼저 Phase 1(ko 단독)을 완료해 기존 CJK 산출물 상태를 만든다.
+            ko_cfg = self._make_ko_test_config(prepared_dir=prepared_dir, tmp_dir=local_tmp)
+
+            def fake_list_files(repo_id: str) -> list[str]:
+                return list(repo_listings[repo_id])
+
+            downloaded_log: list[str] = []
+            fail_on_en_second_shard = True
+
+            def flaky_en_download(repo_id: str, remote_filename: str, target_dir: Path) -> Path:
+                if fail_on_en_second_shard and remote_filename == "miracl-corpus-v1.0-en/docs-1.jsonl.gz":
+                    raise ConnectionError("Simulated Colab disconnect mid-way through en corpus")
+                downloaded_log.append(remote_filename)
+                source_file = remote_tree[(repo_id, remote_filename)]
+                target_dir.mkdir(parents=True, exist_ok=True)
+                dest_file = target_dir / Path(remote_filename).name
+                dest_file.write_bytes(source_file.read_bytes())
+                return dest_file
+
+            run_miracl_prep(
+                ko_cfg,
+                list_files_fn=fake_list_files,
+                download_file_fn=flaky_en_download,
+                sleep_fn=lambda _sec: None,
+                progress_fn=None,
+            )
+            downloaded_log.clear()
+
+            # 3) Phase 2 확장 설정: languages=("ko", "ar", "en"), heldout_eval_languages=("de", "yo")
+            phase2_cfg = replace(
+                ko_cfg,
+                data=replace(
+                    ko_cfg.data,
+                    languages=("ko", "ar", "en"),
+                    heldout_eval_languages=("de", "yo"),
+                ),
+                miracl_prep=replace(ko_cfg.miracl_prep, download_max_retries=0),
+            )
+            progress_messages: list[str] = []
+            with self.assertRaisesRegex(ConnectionError, "Simulated Colab disconnect"):
+                run_miracl_prep(
+                    phase2_cfg,
+                    list_files_fn=fake_list_files,
+                    download_file_fn=flaky_en_download,
+                    sleep_fn=lambda _sec: None,
+                    progress_fn=progress_messages.append,
+                )
+
+            # en 도중 세션이 끊겼더라도 기존 ko는 다운로드 0회로 스킵되었고, 직전 완료된 ar는 prep_manifest.json에 원자적 커밋되어 있어야 한다!
+            self.assertFalse(any("ko" in item for item in downloaded_log))
+            partial_manifest = load_prep_manifest(prepared_dir / "prep_manifest.json")
+            partial_entries = partial_manifest["entries"]
+            assert isinstance(partial_entries, dict)
+            self.assertIn("ko", partial_entries)
+            self.assertIn("ar", partial_entries)
+            self.assertNotIn("en", partial_entries)
+            self.assertTrue((prepared_dir / "train_ar.jsonl").is_file())
+            self.assertTrue((prepared_dir / "dev_ar.jsonl").is_file())
+
+            # 4) 재실행 시 ko와 ar 모두 자동 스킵되고 en(train+dev)과 de/yo(dev-only)만 완료된다.
+            fail_on_en_second_shard = False
+            downloaded_log.clear()
+            progress_messages.clear()
+
+            resumed_summary = run_miracl_prep(
+                phase2_cfg,
+                list_files_fn=fake_list_files,
+                download_file_fn=flaky_en_download,
+                sleep_fn=lambda _sec: None,
+                progress_fn=progress_messages.append,
+            )
+            self.assertFalse(any("ko" in item or "ar" in item for item in downloaded_log))
+            self.assertTrue(any("[en] part 2/2" in msg for msg in progress_messages))
+
+            by_lang_split = {(item.lang, item.split): item for item in resumed_summary.split_summaries}
+            self.assertTrue(by_lang_split[("ko", "train")].is_skipped)
+            self.assertTrue(by_lang_split[("ko", "dev")].is_skipped)
+            self.assertTrue(by_lang_split[("ar", "train")].is_skipped)
+            self.assertTrue(by_lang_split[("ar", "dev")].is_skipped)
+            self.assertFalse(by_lang_split[("en", "train")].is_skipped)
+            self.assertFalse(by_lang_split[("en", "dev")].is_skipped)
+            self.assertFalse(by_lang_split[("de", "dev")].is_skipped)
+            self.assertFalse(by_lang_split[("yo", "dev")].is_skipped)
+            self.assertNotIn(("de", "train"), by_lang_split)
+            self.assertNotIn(("yo", "train"), by_lang_split)
+            self.assertFalse((prepared_dir / "train_de.jsonl").exists())
+            self.assertFalse((prepared_dir / "train_yo.jsonl").exists())
+            self.assertTrue((prepared_dir / "dev_de.jsonl").is_file())
+            self.assertTrue((prepared_dir / "dev_yo.jsonl").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

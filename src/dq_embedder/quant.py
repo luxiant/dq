@@ -7,6 +7,8 @@ MSE-Optimal 스케일로 결정하고 스텝마다 `±10%` 상대 변화율 클�
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+import contextlib
 import math
 import torch
 from torch import nn
@@ -451,6 +453,38 @@ class QuantizedLinear(nn.Module):
         else:
             self.register_parameter("group_scales", None)
 
+        self._eval_quantized_weight_cache: torch.Tensor | None = None
+
+    @property
+    def has_eval_quantization_cache(self) -> bool:
+        return self._eval_quantized_weight_cache is not None
+
+    def clear_eval_quantization_cache(self) -> None:
+        """추론 전용 가짜 양자화 가중치 캐시를 즉시 해제해 메모리를 반환하고 학습 오염을 차단한다."""
+        self._eval_quantized_weight_cache = None
+
+    @torch.no_grad()
+    def populate_eval_quantization_cache(self) -> None:
+        """`eval()` 모드에서 이산화 가중치를 1회 사전 계산해 캐시 슬롯에 보관한다 (`D-011`)."""
+        if self.training:
+            raise RuntimeError(
+                "Cannot populate eval quantization cache while QuantizedLinear is in training mode"
+            )
+        if self.scheme == "FP32" or self.group_scales is None:
+            self._eval_quantized_weight_cache = None
+            return
+        self._eval_quantized_weight_cache = fake_quantize_kquant_groups(
+            self.weight.detach(),
+            self.group_scales.detach(),
+            self.scheme,
+        ).detach()
+
+    def train(self, mode: bool = True) -> QuantizedLinear:
+        if mode:
+            self.clear_eval_quantization_cache()
+        super().train(mode)
+        return self
+
     @torch.no_grad()
     def reset_mse_optimal_scales(
         self,
@@ -460,6 +494,7 @@ class QuantizedLinear(nn.Module):
         max_ratio: float = MSE_MAX_RATIO_DEFAULT,
     ) -> None:
         """사전학습 가중치 주입 후 현재 `self.weight`에 대해 `G=32` MSE-Optimal 스케일을 재초기화한다."""
+        self.clear_eval_quantization_cache()
         if self.scheme == "FP32" or self.group_scales is None:
             return
         optimal = compute_mse_optimal_block_scales(
@@ -478,7 +513,11 @@ class QuantizedLinear(nn.Module):
         return fake_quantize_kquant_groups(self.weight, self.group_scales, self.scheme)
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        quantized_weight = self.quantize_master_weight().to(dtype=inputs.dtype)
+        if not self.training and self._eval_quantized_weight_cache is not None:
+            base_weight = self._eval_quantized_weight_cache
+        else:
+            base_weight = self.quantize_master_weight()
+        quantized_weight = base_weight.to(dtype=inputs.dtype)
         bias_cast = self.bias.to(dtype=inputs.dtype) if self.bias is not None else None
         return F.linear(inputs, quantized_weight, bias_cast)
 
@@ -535,6 +574,46 @@ class QuantizedEmbedding(nn.Module):
         else:
             self.register_parameter("group_scales", None)
 
+        self._eval_quantized_weight_cache: torch.Tensor | None = None
+
+    @property
+    def has_eval_quantization_cache(self) -> bool:
+        return self._eval_quantized_weight_cache is not None
+
+    def clear_eval_quantization_cache(self) -> None:
+        """추론 전용 가짜 양자화 어휘 임베딩 캐시를 즉시 해제한다."""
+        self._eval_quantized_weight_cache = None
+
+    @torch.no_grad()
+    def populate_eval_quantization_cache(self, *, row_chunk_size: int = 16384) -> None:
+        """`eval()` 모드에서 어휘 임베딩 테이블을 행 청크 단위로 1회 가짜 양자화해 캐싱한다 (`D-011`)."""
+        if self.training:
+            raise RuntimeError(
+                "Cannot populate eval quantization cache while QuantizedEmbedding is in training mode"
+            )
+        if isinstance(row_chunk_size, bool) or row_chunk_size <= 0:
+            raise ValueError(f"row_chunk_size must be positive, got {row_chunk_size!r}")
+        if self.scheme == "FP32" or self.group_scales is None:
+            self._eval_quantized_weight_cache = None
+            return
+        chunks: list[torch.Tensor] = []
+        total_rows = int(self.weight.shape[0])
+        for start in range(0, total_rows, row_chunk_size):
+            end = min(start + row_chunk_size, total_rows)
+            quantized_rows = fake_quantize_kquant_groups(
+                self.weight[start:end].detach(),
+                self.group_scales[start:end].detach(),
+                self.scheme,
+            )
+            chunks.append(quantized_rows.detach())
+        self._eval_quantized_weight_cache = torch.cat(chunks, dim=0)
+
+    def train(self, mode: bool = True) -> QuantizedEmbedding:
+        if mode:
+            self.clear_eval_quantization_cache()
+        super().train(mode)
+        return self
+
     @torch.no_grad()
     def reset_mse_optimal_scales(
         self,
@@ -544,6 +623,7 @@ class QuantizedEmbedding(nn.Module):
         max_ratio: float = MSE_MAX_RATIO_DEFAULT,
     ) -> None:
         """사전학습 어휘 임베딩 주입 후 `G=32` MSE-Optimal 스케일을 청크 단위로 재초기화한다."""
+        self.clear_eval_quantization_cache()
         if self.scheme == "FP32" or self.group_scales is None:
             return
         optimal = compute_mse_optimal_block_scales(
@@ -556,8 +636,40 @@ class QuantizedEmbedding(nn.Module):
         self.group_scales.copy_(optimal)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if not self.training and self._eval_quantized_weight_cache is not None:
+            return F.embedding(input_ids, self._eval_quantized_weight_cache)
         gathered_weights = F.embedding(input_ids, self.weight)
         if self.scheme == "FP32" or self.group_scales is None:
             return gathered_weights
         gathered_scales = F.embedding(input_ids, self.group_scales)
         return fake_quantize_kquant_groups(gathered_weights, gathered_scales, self.scheme)
+
+
+@contextlib.contextmanager
+def cached_eval_quantization(model: nn.Module) -> Iterator[nn.Module]:
+    """`eval()` 추론 시 모든 양자화 모듈의 이산화 가중치를 1회 캐싱하고 종료 시 `finally`에서 반드시 해제한다 (`D-011`)."""
+    if bool(getattr(model, "training", False)):
+        raise RuntimeError(
+            "cached_eval_quantization(model) requires model.training is False; call model.eval() first"
+        )
+
+    quantized_modules: list[QuantizedLinear | QuantizedEmbedding] = []
+    for module in model.modules():
+        if isinstance(module, (QuantizedLinear, QuantizedEmbedding)):
+            if module.training:
+                raise RuntimeError(
+                    "cached_eval_quantization(model) detected a quantized submodule in training mode"
+                )
+            quantized_modules.append(module)
+
+    newly_populated: list[QuantizedLinear | QuantizedEmbedding] = []
+    try:
+        with torch.no_grad():
+            for module in quantized_modules:
+                if not module.has_eval_quantization_cache:
+                    newly_populated.append(module)
+                    module.populate_eval_quantization_cache()
+        yield model
+    finally:
+        for module in newly_populated:
+            module.clear_eval_quantization_cache()

@@ -1,0 +1,138 @@
+# DQ-embedder Phase 2 다국어(MIRACL 16개 학습 언어 + de/yo 봉인 dev 평가) 파이프라인 설정 파일 (D-001 ~ D-011)
+
+[model]
+student_name = "Alibaba-NLP/gte-multilingual-base"
+teacher_dense_name = "Qwen/Qwen3-Embedding-4B"
+teacher_hybrid_name = "BAAI/bge-m3"
+num_layers = 12
+hidden_dim = 768
+ffn_dim = 3072
+pooling_mode = "cls"
+tokenizer_padding_side = "right"
+
+[quantization]
+subblock_size = 32
+superblock_size = 256
+early_layer_cutoff = 3
+embedding_scheme = "Q4_K"
+early_linear_scheme = "Q4_K"
+attention_scheme = "Q4_K"
+late_ffn_scheme = "Q3_K"
+norm_scheme = "FP32"
+mse_init_grid_points = 61
+mse_init_min_ratio = 0.45
+mse_init_max_ratio = 1.15
+scale_max_rel_step = 0.10
+min_quant_scale = 1.0e-7
+
+[loss]
+teacher_qwen_weight = 0.5
+teacher_bge_weight = 0.5
+zscore_eps = 1.0e-12
+tau_kd = 0.05
+tau_nce = 0.05
+false_negative_margin = 0.1
+weight_sd_kl = 0.6
+weight_mp_nce = 0.4
+weight_quarto = 1.0
+lambda_ad = 0.5
+quarto_ref_length = 64.0
+quarto_min_weight = 0.25
+quarto_max_weight = 4.0
+self_teacher_layer_index = 9
+
+[data]
+dataset_name = "miracl"
+languages = [
+    "ar", "bn", "en", "es", "fa", "fi", "fr", "hi",
+    "id", "ja", "ko", "ru", "sw", "te", "th", "zh",
+]
+heldout_eval_languages = ["de", "yo"]
+multinomial_alpha = 0.5
+batch_size = 64
+top_k_candidates = 16
+num_shards = 16
+shard_max_records = 1024
+stream_buffer_size = 256
+max_corrupt_row_ratio = 0.01
+
+[training]
+seed = 42
+epochs = 2
+micro_batch_size = 4
+effective_batch_size = 64
+warmup_ratio = 0.10
+lr_linear = 1.5e-5
+lr_embedding = 1.0e-5
+lr_quant_scale = 1.5e-5
+lr_norm_bias = 1.5e-5
+wd_linear = 0.01
+wd_embedding = 0.0
+wd_quant_scale = 0.0
+wd_norm_bias = 0.0
+grad_scaler_init_scale = 8192.0
+grad_scaler_growth_interval = 2000
+use_gradient_checkpointing = true
+gradient_checkpointing_use_reentrant = false
+max_grad_norm = 1.0
+dry_run_steps = 10
+checkpoint_interval_steps = 200
+save_every_steps = 100
+merge_last_k_epochs = 2
+eval_batch_size = 64
+dryrun_eval_queries = 100
+bootstrap_resamples = 1000
+student_max_seq_length = 512
+checkpoint_prefix = "phase2c"
+
+[paths]
+data_prep_dir = "/content/drive/MyDrive/analytics/dq/data/miracl_prep"
+shards_dir = "/content/drive/MyDrive/analytics/dq/shards"
+checkpoints_dir = "/content/drive/MyDrive/analytics/dq/checkpoints_phase2"
+tmp_dir = "tmp"
+
+[storage]
+drive_root = "/content/drive/MyDrive/analytics/dq"
+logs_dir = "/content/drive/MyDrive/analytics/dq/logs"
+manifest_filename = "prep_manifest.json"
+
+[miracl_prep]
+queries_repo_id = "miracl/miracl"
+corpus_repo_id = "miracl/miracl-corpus"
+splits = ["train", "dev"]
+download_max_retries = 3
+retry_initial_backoff_sec = 1.0
+max_missing_doc_ratio = 0.01
+cleanup_raw_corpus_after_filter = true
+
+[runtime]
+amp_dtype = "bf16"
+prefer_gpu = "L4"
+fallback_gpu = "A100"
+should_keep_fp32_master_and_hps = true
+bge_m3_dense_weight = 0.4
+bge_m3_sparse_weight = 0.2
+bge_m3_colbert_weight = 0.4
+student_attn_implementation = "sdpa"
+dryrun_report_filename = "phase2c_dryrun_report.json"
+final_eval_report_filename = "phase2c_final_eval_report.json"
+full_corpus_top_k = 100
+full_corpus_eval_languages = ["ko", "ar", "hi", "sw"]
+full_corpus_eval_batch_size = 256
+full_corpus_eval_models = ["1_fp16_original", "4_qat_merged_recalibrated"]
+
+[teacher_extract]
+extract_split = "train"
+qwen_model_id = "Qwen/Qwen3-Embedding-4B"
+bge_model_id = "BAAI/bge-m3"
+qwen_query_instruction = "Given a web search query, retrieve relevant passages that answer the query"
+bge_mode_weights = [0.4, 0.2, 0.4]
+max_seq_length = 512
+bge_batch_size = 32
+qwen_batch_size = 16
+shard_size = 256
+dry_run_max_queries = 100
+attn_implementation = "sdpa"
+extract_manifest_filename = "extract_manifest.json"
+dry_run_report_filename = "phase2b_dryrun_report.json"
+full_extract_report_filename = "phase2b_full_extract_report.json"

@@ -349,6 +349,105 @@ class TeacherExtractStdlibTests(unittest.TestCase):
             self.assertEqual(len(sampled), 5)
             self.assertEqual([rec.lang for rec in sampled[:3]], ["ko", "ja", "zh"])
 
+    def test_preserve_cjk_shards_incrementally_and_block_heldout_languages(self) -> None:
+        cjk_records = [
+            MiraclRecord(f"{lang}_{i}", lang, f"{lang} q{i}", ("d0",), (), {"d0": "doc"})
+            for lang in ("ko", "ja", "zh")
+            for i in range(5)
+        ]
+        new_lang_records = [
+            MiraclRecord(f"{lang}_{i}", lang, f"{lang} q{i}", ("d0",), (), {"d0": "doc"})
+            for lang in ("ar", "en", "sw")
+            for i in range(4)
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp_dir_str:
+            shards_dir = Path(tmp_dir_str) / "shards"
+            shards_dir.mkdir(parents=True)
+
+            # 1) Phase 1-B CJK 단독 계획 및 샤드 파일·extract_manifest.json 기록
+            cjk_plans = plan_extraction_shards(
+                cjk_records,
+                shard_size=256,
+                num_shards=16,
+                shards_dir=shards_dir,
+            )
+            cjk_manifest_shards: dict[str, dict[str, object]] = {}
+            for plan in cjk_plans:
+                assert plan.manifest_jsonl_path is not None
+                assert plan.safetensors_path is not None
+                manifest_lines = [
+                    json.dumps({"query_id": rec.query_id, "lang": rec.lang}) + "\n"
+                    for rec in plan.records
+                ]
+                plan.manifest_jsonl_path.write_text("".join(manifest_lines), encoding="utf-8")
+                _write_fake_safetensors_binary(plan.safetensors_path, len(plan.records))
+                m_sha, m_bytes, _ = compute_manifest_jsonl_digest(plan.manifest_jsonl_path)
+                t_sha, t_bytes = compute_binary_file_digest(plan.safetensors_path)
+                cjk_manifest_shards[plan.shard_id] = {
+                    "shard_id": plan.shard_id,
+                    "lang": plan.lang,
+                    "record_count": len(plan.records),
+                    "query_ids_sha256": plan.query_ids_sha256,
+                    "manifest_bytes": m_bytes,
+                    "manifest_sha256": m_sha,
+                    "safetensors_bytes": t_bytes,
+                    "safetensors_sha256": t_sha,
+                }
+
+            save_json_atomic(
+                {"schema_version": "0.1.0-phase1b", "shards": cjk_manifest_shards},
+                shards_dir / "extract_manifest.json",
+            )
+
+            # 2) 다국어 확장 시 기존 CJK 샤드 ID·query_ids_sha256이 100% 호환·스킵되고 신규 언어만 pending인지 검증
+            phase2_plans = plan_extraction_shards(
+                [*new_lang_records, *cjk_records],
+                shard_size=256,
+                num_shards=16,
+                shards_dir=shards_dir,
+                heldout_eval_languages=("de", "yo"),
+            )
+            cjk_in_p2 = [p for p in phase2_plans if p.lang in {"ko", "ja", "zh"}]
+            new_in_p2 = [p for p in phase2_plans if p.lang in {"ar", "en", "sw"}]
+
+            self.assertEqual(
+                [(p.shard_id, p.query_ids_sha256) for p in cjk_in_p2],
+                [(p.shard_id, p.query_ids_sha256) for p in cjk_plans],
+            )
+            self.assertTrue(all(p.is_completed for p in cjk_in_p2))
+            self.assertTrue(all(not p.is_completed for p in new_in_p2))
+
+            # 3) 봉인 언어(de, yo)가 샤드 계획 또는 추출 로더에 유입될 경우 즉시 Fail-Loud 차단 검증
+            for forbidden_lang in ("de", "yo"):
+                leaked_record = MiraclRecord(
+                    f"{forbidden_lang}_0",
+                    forbidden_lang,
+                    "sealed dev query",
+                    ("d0",),
+                    (),
+                    {"d0": "doc"},
+                )
+                with self.assertRaisesRegex(ValueError, "Heldout evaluation-only language"):
+                    plan_extraction_shards(
+                        [*cjk_records, leaked_record],
+                        shard_size=256,
+                        num_shards=16,
+                        heldout_eval_languages=("de", "yo"),
+                    )
+
+            base_cfg = load_phase1_config(PHASE1_CJK_CONFIG_PATH)
+            bad_cfg = replace(
+                base_cfg,
+                data=replace(
+                    base_cfg.data,
+                    languages=("ko", "de"),
+                    heldout_eval_languages=("de", "yo"),
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "Heldout evaluation-only"):
+                load_extraction_records(bad_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

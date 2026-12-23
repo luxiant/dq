@@ -69,6 +69,8 @@ def _iter_score_pairs_from_path(
     shards_path: Path,
     *,
     extract_manifest_filename: str,
+    allowed_languages: frozenset[str] | None = None,
+    excluded_languages: frozenset[str] = frozenset(),
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """`extract_manifest.json` 또는 샤드 디렉토리를 스트리밍으로 순회해 `(qwen, bge)` 점수 쌍을 방출한다."""
     from dq_embedder.shard_io import iter_teacher_shard_records
@@ -97,6 +99,11 @@ def _iter_score_pairs_from_path(
             entry = raw_shards[shard_key]
             if not isinstance(entry, Mapping):
                 raise ValueError(f"Invalid shard entry {shard_key!r} in {manifest_file}")
+            shard_lang = str(entry.get("lang") or str(shard_key).split("_", 1)[0])
+            if shard_lang in excluded_languages:
+                continue
+            if allowed_languages is not None and shard_lang not in allowed_languages:
+                continue
             raw_jsonl = (
                 entry.get("manifest_filename")
                 or entry.get("manifest_path")
@@ -132,12 +139,22 @@ def _iter_score_pairs_from_path(
         seen_tensors: set[Path] = set()
         for jsonl_path in sorted(shards_path.glob("*.manifest.jsonl")):
             stem_prefix = jsonl_path.name[: -len(".manifest.jsonl")]
+            shard_lang = stem_prefix.split("_", 1)[0]
+            if shard_lang in excluded_languages:
+                continue
+            if allowed_languages is not None and shard_lang not in allowed_languages:
+                continue
             tensors_path = shards_path / f"{stem_prefix}.safetensors"
             if tensors_path.is_file():
                 shard_file_pairs.append((jsonl_path, tensors_path))
                 seen_tensors.add(tensors_path)
         for jsonl_path in sorted(shards_path.glob("*.jsonl")):
             if jsonl_path.name.endswith(".manifest.jsonl"):
+                continue
+            shard_lang = jsonl_path.stem.split("_", 1)[0]
+            if shard_lang in excluded_languages:
+                continue
+            if allowed_languages is not None and shard_lang not in allowed_languages:
                 continue
             tensors_path = jsonl_path.with_suffix(".safetensors")
             if tensors_path.is_file() and tensors_path not in seen_tensors:
@@ -148,6 +165,10 @@ def _iter_score_pairs_from_path(
 
     for jsonl_path, tensors_path in shard_file_pairs:
         for record in iter_teacher_shard_records(jsonl_path, tensors_path):
+            if record.lang in excluded_languages:
+                continue
+            if allowed_languages is not None and record.lang not in allowed_languages:
+                continue
             yield record.qwen_scores_fp32, record.bge_scores_fp32
 
 
@@ -155,15 +176,29 @@ def compute_corpus_score_stats(
     shards_source: str | Path | Iterable[Any],
     *,
     extract_manifest_filename: str = "extract_manifest.json",
+    allowed_languages: Sequence[str] | None = None,
+    excluded_languages: Sequence[str] = (),
 ) -> CorpusScoreStats:
-    """교사 추출 샤드 전체를 스트리밍으로 1-pass 순회해 전역 `(mu_Q, sigma_Q, mu_B, sigma_B)`를 계산한다 (`D-010`).
+    """교사 추출 샤드 전체를 스트리밍으로 1-pass 순회해 전역 `(mu_Q, sigma_Q, mu_B, sigma_B)`를 계산한다 (`D-010`, `D-011`).
 
-    전체 코퍼스 점수를 리스트로 메모리에 적재하지 않고 FP64 Chan-Welford 온라인 누산기를 사용한다.
+    전체 코퍼스 점수를 리스트로 메모리에 적재하지 않고 FP64 Chan-Welford 온라인 누산기를 사용하며,
+    `excluded_languages`(예: 봉인 평가 언어 `de`, `yo`)는 전역 Z-점수 통계에서 완전히 배제한다.
     """
+    allowed_set = frozenset(allowed_languages) if allowed_languages is not None else None
+    excluded_set = frozenset(excluded_languages)
+    if allowed_set is not None and (allowed_set & excluded_set):
+        overlap = sorted(allowed_set & excluded_set)
+        raise ValueError(
+            f"allowed_languages and excluded_languages must be disjoint in compute_corpus_score_stats, "
+            f"overlap: {overlap}"
+        )
+
     if isinstance(shards_source, (str, Path)):
         score_pair_stream: Iterable[Any] = _iter_score_pairs_from_path(
             Path(shards_source),
             extract_manifest_filename=extract_manifest_filename,
+            allowed_languages=allowed_set,
+            excluded_languages=excluded_set,
         )
     else:
         score_pair_stream = shards_source
@@ -176,6 +211,12 @@ def compute_corpus_score_stats(
 
     for item in score_pair_stream:
         if hasattr(item, "qwen_scores_fp32") and hasattr(item, "bge_scores_fp32"):
+            rec_lang = getattr(item, "lang", None)
+            if isinstance(rec_lang, str):
+                if rec_lang in excluded_set:
+                    continue
+                if allowed_set is not None and rec_lang not in allowed_set:
+                    continue
             qwen_tensor = item.qwen_scores_fp32
             bge_tensor = item.bge_scores_fp32
         elif (
@@ -187,6 +228,10 @@ def compute_corpus_score_stats(
             from dq_embedder.shard_io import iter_teacher_shard_records
 
             for sub_record in iter_teacher_shard_records(item[0], item[1]):
+                if sub_record.lang in excluded_set:
+                    continue
+                if allowed_set is not None and sub_record.lang not in allowed_set:
+                    continue
                 q_sub = _ensure_finite_fp32(sub_record.qwen_scores_fp32, "corpus_qwen_scores")
                 b_sub = _ensure_finite_fp32(sub_record.bge_scores_fp32, "corpus_bge_scores")
                 if q_sub.numel() != b_sub.numel():

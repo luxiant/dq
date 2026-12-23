@@ -469,6 +469,7 @@ def plan_extraction_shards(
     shards_dir: str | Path | None = None,
     extract_manifest_entries: Mapping[str, Mapping[str, object]] | None = None,
     extract_manifest_filename: str = "extract_manifest.json",
+    heldout_eval_languages: Sequence[str] = (),
     force_overwrite: bool = False,
 ) -> tuple[PlannedExtractionShard, ...]:
     """단일 언어 제약과 `sha256` 결정론적 버킷을 준수해 고정 상한 크기 샤드를 계획하고 완료 샤드를 판별한다."""
@@ -476,6 +477,7 @@ def plan_extraction_shards(
         raise ValueError(f"shard_size must be a positive integer, got {shard_size!r}")
     if isinstance(num_shards, bool) or not isinstance(num_shards, int) or num_shards <= 0:
         raise ValueError(f"num_shards must be a positive integer, got {num_shards!r}")
+    heldout_set = frozenset(heldout_eval_languages)
 
     resolved_shards_dir = Path(shards_dir) if shards_dir is not None else None
     resolved_entries: Mapping[str, Mapping[str, object]] = {}
@@ -499,6 +501,11 @@ def plan_extraction_shards(
             raise TypeError(f"Expected MiraclRecord, got {type(record).__name__}")
         if not is_allowed_dataset(record.dataset):
             raise ValueError(f"Disallowed dataset in extraction planning: {record.dataset!r}")
+        if record.lang in heldout_set:
+            raise ValueError(
+                f"Heldout evaluation-only language {record.lang!r} is forbidden in teacher extraction "
+                f"(Fail-Loud per D-011)"
+            )
         if record.lang not in buckets_by_lang:
             language_order.append(record.lang)
             buckets_by_lang[record.lang] = {}
@@ -664,6 +671,13 @@ def load_extraction_records(
         raise ValueError(
             f"Only 'train' split may be extracted per D-009, got {config.teacher_extract.extract_split!r}"
         )
+    heldout_set = frozenset(config.data.heldout_eval_languages)
+    overlap_langs = sorted(set(config.data.languages) & heldout_set)
+    if overlap_langs:
+        raise ValueError(
+            f"Heldout evaluation-only languages {overlap_langs} must never be included in "
+            f"teacher extraction languages (Fail-Loud per D-011)"
+        )
     if max_queries is not None and (isinstance(max_queries, bool) or max_queries <= 0):
         raise ValueError(f"max_queries must be a positive integer or None, got {max_queries!r}")
 
@@ -672,6 +686,10 @@ def load_extraction_records(
     total_available_queries = 0
 
     for lang in config.data.languages:
+        if lang in heldout_set:
+            raise ValueError(
+                f"Heldout evaluation-only language {lang!r} forbidden in teacher extraction (D-011)"
+            )
         split_file = prepared_dir / f"{config.teacher_extract.extract_split}_{lang}.jsonl"
         if not split_file.is_file():
             raise FileNotFoundError(f"Prepared MIRACL train split not found: {split_file}")
@@ -684,12 +702,15 @@ def load_extraction_records(
     if max_queries is None:
         all_records: list[MiraclRecord] = []
         for lang in config.data.languages:
-            all_records.extend(
-                iter_miracl_records(
-                    split_paths[lang],
-                    max_corrupt_row_ratio=config.data.max_corrupt_row_ratio,
-                )
-            )
+            for record in iter_miracl_records(
+                split_paths[lang],
+                max_corrupt_row_ratio=config.data.max_corrupt_row_ratio,
+            ):
+                if record.lang in heldout_set:
+                    raise ValueError(
+                        f"Heldout evaluation-only record lang={record.lang!r} detected in {split_paths[lang]} (D-011)"
+                    )
+                all_records.append(record)
         return all_records, total_available_queries
 
     active_streams = deque(
@@ -709,6 +730,10 @@ def load_extraction_records(
             record = next(stream)
         except StopIteration:
             continue
+        if record.lang in heldout_set:
+            raise ValueError(
+                f"Heldout evaluation-only record lang={record.lang!r} detected in {split_paths[lang]} (D-011)"
+            )
         sampled_records.append(record)
         active_streams.append((lang, stream))
 
@@ -737,7 +762,7 @@ def _resolve_amp_torch_dtype(amp_dtype: str, device_type: str) -> torch.dtype:
     if amp_dtype == "fp16":
         return torch.float16 if device_type == "cuda" else torch.float32
     if amp_dtype == "bf16":
-        return torch.bfloat16
+        return torch.bfloat16 if device_type == "cuda" else torch.float32
     if amp_dtype == "fp32":
         return torch.float32
     raise ValueError(f"Unsupported amp_dtype: {amp_dtype!r}")
@@ -1506,7 +1531,6 @@ def _save_pass1_cache_atomic(
     cache_dir: Path,
 ) -> tuple[Path, Path]:
     from safetensors.torch import save_file
-    import torch
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     tensors_dest = cache_dir / f"{shard_id}.bge_pass1.safetensors"
@@ -1632,6 +1656,10 @@ def serialize_extraction_report(report: ExtractionReport) -> dict[str, object]:
     return payload
 
 
+def _default_extract_progress_log(message: str) -> None:
+    print(message, flush=True)
+
+
 def run_two_pass_extraction(
     config: Phase1Config,
     *,
@@ -1648,6 +1676,7 @@ def run_two_pass_extraction(
     bge_scorer_factory: Callable[[], BgeScorerProtocol] | None = None,
     qwen_encoder_factory: Callable[[], QwenEncoderProtocol] | None = None,
     after_pass1_cleanup_hook: Callable[[], None] | None = None,
+    progress_fn: Callable[[str], None] | None = _default_extract_progress_log,
 ) -> ExtractionReport:
     """Pass 1(`BAAI/bge-m3`) → VRAM 완전 해제 → Pass 2(`Qwen3-Embedding-4B`) 순차 추출을 실행한다."""
     import torch
@@ -1655,6 +1684,13 @@ def run_two_pass_extraction(
 
     if not is_allowed_dataset(config.data.dataset_name):
         raise ValueError(f"Disallowed dataset: {config.data.dataset_name!r}")
+    heldout_set = frozenset(config.data.heldout_eval_languages)
+    overlap_langs = sorted(set(config.data.languages) & heldout_set)
+    if overlap_langs:
+        raise ValueError(
+            f"Heldout evaluation-only languages {overlap_langs} are forbidden in teacher extraction "
+            f"(Fail-Loud per D-011)"
+        )
 
     if records is None:
         loaded_records, detected_total_queries = load_extraction_records(
@@ -1720,11 +1756,31 @@ def run_two_pass_extraction(
         shards_dir=resolved_shards_dir,
         extract_manifest_entries=typed_existing_entries,
         extract_manifest_filename=config.teacher_extract.extract_manifest_filename,
+        heldout_eval_languages=config.data.heldout_eval_languages,
         force_overwrite=force_overwrite,
     )
 
     pending_plans = [plan for plan in shard_plans if not plan.is_completed]
     skipped_plans = [plan for plan in shard_plans if plan.is_completed]
+    skipped_query_total = sum(len(plan.records) for plan in skipped_plans)
+    pending_query_total = sum(len(plan.records) for plan in pending_plans)
+
+    # 스킵된 기존 완료 샤드(예: Phase 1-B CJK 48개 샤드)가 extract_manifest["shards"]에 100% 보존되도록 보장한다.
+    for skipped_plan in skipped_plans:
+        if skipped_plan.shard_id not in manifest_shards_map and skipped_plan.shard_id in typed_existing_entries:
+            manifest_shards_map[skipped_plan.shard_id] = dict(
+                typed_existing_entries[skipped_plan.shard_id]
+            )
+
+    if progress_fn is not None:
+        skipped_langs = sorted({plan.lang for plan in skipped_plans})
+        pending_langs = sorted({plan.lang for plan in pending_plans})
+        progress_fn(
+            f"[extract:plan] mode={'dry_run' if is_dry_run else 'full'} "
+            f"total_shards={len(shard_plans)} | skipped={len(skipped_plans)} shards "
+            f"({skipped_query_total}q, langs={skipped_langs}) | "
+            f"pending={len(pending_plans)} shards ({pending_query_total}q, langs={pending_langs})"
+        )
 
     selected_by_shard: dict[str, list[SelectedCandidates]] = {}
     for plan in pending_plans:
@@ -1781,7 +1837,8 @@ def run_two_pass_extraction(
             )
         )
         try:
-            for plan in plans_needing_pass1:
+            total_p1_shards = len(plans_needing_pass1)
+            for p1_idx, plan in enumerate(plans_needing_pass1, 1):
                 shard_items = selected_by_shard[plan.shard_id]
                 bge_scores_list = bge_scorer.score_candidates_batch(shard_items)
                 if len(bge_scores_list) != len(shard_items):
@@ -1795,8 +1852,17 @@ def run_two_pass_extraction(
                     bge_scores_list=bge_scores_list,
                     cache_dir=resolved_cache_dir,
                 )
+                shard_passages = sum(len(item.candidate_doc_ids) for item in shard_items)
                 pass1_queries += len(shard_items)
-                pass1_passages += sum(len(item.candidate_doc_ids) for item in shard_items)
+                pass1_passages += shard_passages
+                if progress_fn is not None:
+                    elapsed_now = time.perf_counter() - pass1_started
+                    progress_fn(
+                        f"[Pass1 BGE-M3] shard {p1_idx}/{total_p1_shards} "
+                        f"({plan.shard_id}, lang={plan.lang}): "
+                        f"queries={len(shard_items)}, passages={shard_passages}, "
+                        f"done_q={pass1_queries}, elapsed={elapsed_now:.1f}s"
+                    )
         finally:
             bge_scorer = None
             del bge_scorer
@@ -1842,7 +1908,8 @@ def run_two_pass_extraction(
             )
         )
         try:
-            for plan in pending_plans:
+            total_p2_shards = len(pending_plans)
+            for p2_idx, plan in enumerate(pending_plans, 1):
                 assert plan.manifest_jsonl_path is not None
                 assert plan.safetensors_path is not None
                 shard_items = selected_by_shard[plan.shard_id]
@@ -1938,6 +2005,16 @@ def run_two_pass_extraction(
                 written_shards += 1
                 pass2_queries += len(shard_items)
                 pass2_passages += shard_passage_count
+                if progress_fn is not None:
+                    elapsed_now = time.perf_counter() - pass2_started
+                    progress_fn(
+                        f"[Pass2 Qwen3-4B] shard {p2_idx}/{total_p2_shards} "
+                        f"({plan.shard_id}, lang={plan.lang}): "
+                        f"queries={written_count}, passages={shard_passage_count}, "
+                        f"done_q={pass2_queries}/{pending_query_total}, "
+                        f"total_manifest_shards={len(manifest_shards_map)}, "
+                        f"elapsed={elapsed_now:.1f}s"
+                    )
         finally:
             qwen_encoder = None
             del qwen_encoder
@@ -1948,7 +2025,7 @@ def run_two_pass_extraction(
     )
     _release_accelerator_memory(should_reset_peak_stats=False)
 
-    if not extract_manifest_path.is_file():
+    if not extract_manifest_path.is_file() or (skipped_plans and not pending_plans):
         extract_manifest["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
         save_json_atomic(extract_manifest, extract_manifest_path)
 
@@ -2059,7 +2136,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report_path = (
         Path(config.storage.logs_dir) / config.teacher_extract.dry_run_report_filename
         if args.dry_run
-        else Path(config.storage.logs_dir) / "phase1b_full_extract_report.json"
+        else Path(config.storage.logs_dir) / config.teacher_extract.full_extract_report_filename
     )
     report = run_two_pass_extraction(
         config,

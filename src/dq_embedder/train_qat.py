@@ -123,7 +123,7 @@ class QatStepMetrics:
 
 @dataclass(frozen=True)
 class Phase1CDryRunReport:
-    """Phase 1-C 10스텝 드라이런 및 6대 합격 게이트 종합 리포트 (`STOP #2`)."""
+    """QAT 10스텝 드라이런 및 6대 합격 게이트 종합 리포트 (`STOP #2`)."""
 
     schema_version: str
     all_gates_passed: bool
@@ -140,10 +140,17 @@ class Phase1CDryRunReport:
     report_path: str | None
     timestamp_utc: str
 
+    @property
+    def gate4_amp_stability(self) -> dict[str, Any]:
+        return self.gate4_fp16_stability
+
+
+QatDryRunReport = Phase1CDryRunReport
+
 
 @dataclass(frozen=True)
 class Phase1CTrainSummary:
-    """본 학습(예: 3에폭) + 후반 에폭 `FP32MasterState` 병합 및 MSE 재보정 결과 요약."""
+    """본 학습 + 후반 에폭 `FP32MasterState` 병합 및 MSE 재보정 결과 요약."""
 
     schema_version: str
     completed_epochs: int
@@ -160,11 +167,15 @@ class Phase1CTrainSummary:
     timestamp_utc: str
 
 
+QatTrainSummary = Phase1CTrainSummary
+
+
 def discover_shard_pairs_with_lang(
     shards_dir: str | Path,
     *,
     extract_manifest_filename: str = "extract_manifest.json",
     allowed_languages: Sequence[str] | None = None,
+    excluded_languages: Sequence[str] = (),
 ) -> list[tuple[int, str, str, Path, Path]]:
     """`extract_manifest.json` 또는 샤드 폴더에서 `(numeric_idx, shard_id, lang, jsonl, safetensors)` 목록을 반환한다."""
     base_dir = Path(shards_dir)
@@ -173,6 +184,12 @@ def discover_shard_pairs_with_lang(
     )
     root_dir = base_dir.parent if base_dir.is_file() else base_dir
     allowed_set = frozenset(allowed_languages) if allowed_languages is not None else None
+    excluded_set = frozenset(excluded_languages)
+    if allowed_set is not None and (allowed_set & excluded_set):
+        overlap = sorted(allowed_set & excluded_set)
+        raise ValueError(
+            f"allowed_languages and excluded_languages must be disjoint, overlap: {overlap}"
+        )
 
     discovered: list[tuple[int, str, str, Path, Path]] = []
     if manifest_file.is_file():
@@ -187,6 +204,8 @@ def discover_shard_pairs_with_lang(
             if not isinstance(entry, Mapping):
                 raise ValueError(f"Invalid shard entry {shard_id!r} in {manifest_file}")
             lang = str(entry.get("lang") or shard_id.split("_", 1)[0])
+            if lang in excluded_set:
+                continue
             if allowed_set is not None and lang not in allowed_set:
                 continue
             raw_jsonl = (
@@ -243,6 +262,8 @@ def discover_shard_pairs_with_lang(
 
         for numeric_idx, (shard_id, jsonl_path, tensors_path) in enumerate(candidates):
             lang = shard_id.split("_", 1)[0]
+            if lang in excluded_set:
+                continue
             if allowed_set is not None and lang not in allowed_set:
                 continue
             discovered.append((numeric_idx, shard_id, lang, jsonl_path, tensors_path))
@@ -268,6 +289,12 @@ def load_joined_qat_samples_by_language(
 
     if not is_allowed_dataset(config.data.dataset_name):
         raise ValueError(f"Disallowed dataset: {config.data.dataset_name!r}")
+    heldout_set = frozenset(config.data.heldout_eval_languages)
+    overlap_langs = sorted(set(config.data.languages) & heldout_set)
+    if overlap_langs:
+        raise ValueError(
+            f"Heldout evaluation-only languages {overlap_langs} must never enter QAT training (D-011)"
+        )
 
     shards_dir = Path(shards_dir_override) if shards_dir_override is not None else Path(config.paths.shards_dir)
     prepared_dir = (
@@ -277,6 +304,7 @@ def load_joined_qat_samples_by_language(
         shards_dir,
         extract_manifest_filename=config.teacher_extract.extract_manifest_filename,
         allowed_languages=config.data.languages,
+        excluded_languages=config.data.heldout_eval_languages,
     )
 
     shards_by_lang: dict[str, list[tuple[int, str, Path, Path]]] = {}
@@ -401,12 +429,20 @@ def build_epoch_monolingual_batches(
     multinomial_alpha: float = 0.5,
     seed: int = 42,
     epoch: int = 0,
+    forbidden_languages: Sequence[str] = (),
 ) -> list[MonolingualQatBatch]:
     """시드 기반 언어 내부 셔플과 `alpha = 0.5` 다항 샘플링으로 에폭의 단일 언어 미니배치 스케줄을 생성한다."""
     if isinstance(effective_batch_size, bool) or effective_batch_size <= 0:
         raise ValueError(f"effective_batch_size must be positive, got {effective_batch_size!r}")
     if not samples_by_lang:
         raise ValueError("samples_by_lang must be non-empty")
+    forbidden_set = frozenset(forbidden_languages)
+    leaked_langs = sorted(set(samples_by_lang.keys()) & forbidden_set)
+    if leaked_langs:
+        raise ValueError(
+            f"Heldout evaluation-only languages {leaked_langs} detected in training batch builder "
+            f"(Fail-Loud per D-011)"
+        )
 
     epoch_seed = int(seed) + int(epoch) * 10007
     lang_counts = {lang: len(items) for lang, items in sorted(samples_by_lang.items()) if items}
@@ -977,7 +1013,11 @@ def _restore_full_qat_checkpoint(
         lr_sd = dict(sched_bundle["lr_scheduler"])
         if lr_sd:
             scheduler.load_state_dict(copy.deepcopy(lr_sd))
-    if scaler is not None and isinstance(sched_bundle.get("grad_scaler"), Mapping):
+    if (
+        scaler is not None
+        and bool(scaler.is_enabled())
+        and isinstance(sched_bundle.get("grad_scaler"), Mapping)
+    ):
         gs_sd = dict(sched_bundle["grad_scaler"])
         if gs_sd:
             scaler.load_state_dict(copy.deepcopy(gs_sd))
@@ -1274,6 +1314,14 @@ def run_phase1c_dryrun(
         raise ValueError(f"lambda_ad must be non-negative, got {lambda_ad}")
 
     if resolved_device.type == "cuda":
+        if (
+            config.runtime.amp_dtype == "bf16"
+            and hasattr(torch.cuda, "is_bf16_supported")
+            and not bool(torch.cuda.is_bf16_supported())
+        ):
+            raise RuntimeError(
+                "amp_dtype='bf16' requested, but current CUDA GPU does not support native BF16"
+            )
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
@@ -1281,14 +1329,31 @@ def run_phase1c_dryrun(
         total_vram_mb = float(
             torch.cuda.get_device_properties(resolved_device).total_memory
         ) / float(1024**2)
+        bf16_hw_supported: bool | None = (
+            bool(torch.cuda.is_bf16_supported())
+            if hasattr(torch.cuda, "is_bf16_supported")
+            else None
+        )
     else:
         device_name = "cpu"
         total_vram_mb = 0.0
+        bf16_hw_supported = None
 
-    # 0. 48개 샤드 전역 (mu_Q, sigma_Q, mu_B, sigma_B) 스트리밍 계산
+    overlap_langs = sorted(
+        set(config.data.languages) & set(config.data.heldout_eval_languages)
+    )
+    if overlap_langs:
+        raise ValueError(
+            f"Heldout evaluation-only languages {overlap_langs} must be disjoint from "
+            f"training languages (Fail-Loud per D-011)"
+        )
+
+    # 0. 학습 언어 샤드 전역 (mu_Q, sigma_Q, mu_B, sigma_B) 스트리밍 계산 (봉인 언어 제외)
     corpus_stats = compute_corpus_score_stats(
         config.paths.shards_dir,
         extract_manifest_filename=config.teacher_extract.extract_manifest_filename,
+        allowed_languages=config.data.languages,
+        excluded_languages=config.data.heldout_eval_languages,
     )
 
     tokenizer = (
@@ -1379,13 +1444,14 @@ def run_phase1c_dryrun(
             multinomial_alpha=config.data.multinomial_alpha,
             seed=config.training.seed,
             epoch=0,
+            forbidden_languages=config.data.heldout_eval_languages,
         )
         if not epoch0_batches:
             raise ValueError("Zero monolingual training batches constructed for dry-run")
 
         steps_per_epoch = len(epoch0_batches)
-        total_planned_3ep_steps = steps_per_epoch * config.training.epochs
-        warmup_steps = compute_warmup_steps(total_planned_3ep_steps, config.training.warmup_ratio)
+        total_planned_cfg_steps = steps_per_epoch * config.training.epochs
+        warmup_steps = compute_warmup_steps(total_planned_cfg_steps, config.training.warmup_ratio)
 
         optimizer = build_four_group_adamw_optimizer(
             student_model,
@@ -1398,7 +1464,7 @@ def run_phase1c_dryrun(
         scheduler = build_cosine_warmup_scheduler(
             optimizer,
             warmup_steps=warmup_steps,
-            total_steps=total_planned_3ep_steps,
+            total_steps=total_planned_cfg_steps,
         )
         scaler = create_grad_scaler(
             amp_dtype=config.runtime.amp_dtype,
@@ -1515,12 +1581,15 @@ def run_phase1c_dryrun(
         processed_queries = sum(m.num_queries for m in step_records)
         steps_per_sec = float(dry_steps) / loop_elapsed
         queries_per_sec = float(processed_queries) / loop_elapsed
-        est_3epoch_sec = float(total_planned_3ep_steps) / max(steps_per_sec, 1.0e-9)
+        est_1epoch_sec = float(steps_per_epoch) / max(steps_per_sec, 1.0e-9)
+        est_cfg_epochs_sec = float(total_planned_cfg_steps) / max(steps_per_sec, 1.0e-9)
+        est_2epoch_sec = est_1epoch_sec * 2.0
+        est_3epoch_sec = est_1epoch_sec * 3.0
 
         # ---------------- Gate 6: HPS FP32 정합 및 체크포인트 저장->재개 다음 스텝 손실 일치 ----------------
         tmp_root = Path(config.paths.tmp_dir)
         tmp_existed_before = tmp_root.exists()
-        probe_ckpt_dir = tmp_root / "phase1c_dryrun_resume_probe"
+        probe_ckpt_dir = tmp_root / f"{config.training.checkpoint_prefix}_dryrun_resume_probe"
         probe_ckpt_dir.mkdir(parents=True, exist_ok=True)
         probe_ckpt_path = probe_ckpt_dir / "probe_resume.pt"
 
@@ -1654,12 +1723,18 @@ def run_phase1c_dryrun(
             },
             gate4_fp16_stability={
                 "passed": gate4_passed,
+                "amp_dtype": config.runtime.amp_dtype,
+                "bf16_hardware_supported": bf16_hw_supported,
                 "dry_run_steps": dry_steps,
                 "has_zero_non_finite": has_zero_non_finite,
                 "grad_scaler_enabled": bool(scaler.is_enabled()),
                 "final_grad_scaler_scale": final_scale,
                 "min_safe_scale": _GRAD_SCALER_MIN_SAFE_SCALE,
                 "skipped_steps": skipped_count,
+                "did_advance_scheduler_all_steps": all(
+                    bool(m.did_advance_scheduler) for m in step_records
+                ),
+                "max_grad_norm_observed": max((m.grad_norm for m in step_records), default=0.0),
             },
             gate5_vram_and_throughput_budget={
                 "passed": gate5_passed,
@@ -1670,9 +1745,24 @@ def run_phase1c_dryrun(
                 "measured_elapsed_sec": loop_elapsed,
                 "steps_per_sec": steps_per_sec,
                 "queries_per_sec": queries_per_sec,
+                "num_training_languages": len(samples_by_lang),
+                "per_language_query_counts": {
+                    lang: len(items) for lang, items in sorted(samples_by_lang.items())
+                },
                 "total_corpus_queries": total_corpus_queries,
+                "effective_batch_size": config.training.effective_batch_size,
+                "micro_batch_size": config.training.micro_batch_size,
+                "configured_epochs": config.training.epochs,
                 "steps_per_epoch": steps_per_epoch,
-                "total_planned_3epoch_steps": total_planned_3ep_steps,
+                "estimated_1epoch_minutes": est_1epoch_sec / 60.0,
+                "estimated_1epoch_hours": est_1epoch_sec / 3600.0,
+                "total_planned_configured_steps": total_planned_cfg_steps,
+                "estimated_configured_epochs_minutes": est_cfg_epochs_sec / 60.0,
+                "estimated_configured_epochs_hours": est_cfg_epochs_sec / 3600.0,
+                "total_planned_2epoch_steps": steps_per_epoch * 2,
+                "estimated_2epoch_minutes": est_2epoch_sec / 60.0,
+                "estimated_2epoch_hours": est_2epoch_sec / 3600.0,
+                "total_planned_3epoch_steps": steps_per_epoch * 3,
                 "estimated_3epoch_minutes": est_3epoch_sec / 60.0,
                 "estimated_3epoch_hours": est_3epoch_sec / 3600.0,
             },
@@ -1757,10 +1847,15 @@ def _merge_multiple_epoch_checkpoints(
     return save_checkpoint_atomic(merged_recalibrated, output_merged_path)
 
 
+def _default_train_progress_log(message: str) -> None:
+    print(message, flush=True)
+
+
 def run_phase1c_qat_training(
     config: Phase1Config,
     *,
     lambda_ad_override: float | None = None,
+    epochs_override: int | None = None,
     resume_checkpoint_path: str | Path | None = None,
     auto_resume_latest: bool = True,
     max_steps_override: int | None = None,
@@ -1768,8 +1863,10 @@ def run_phase1c_qat_training(
     tokenizer_factory: Callable[[], Any] | None = None,
     device: Any = None,
     hf_token: str | None = None,
+    progress_every_steps: int = 10,
+    progress_fn: Callable[[str], None] | None = _default_train_progress_log,
 ) -> Phase1CTrainSummary:
-    """3에폭 `GradCache` QAT 학습, 원자적 체크포인트·재개, 그리고 후반 에폭 병합+MSE 재보정을 실행한다."""
+    """`GradCache` QAT 본 학습, 원자적 체크포인트·재개(`checkpoint_prefix`), 후반 에폭 병합+MSE 재보정을 실행한다."""
     import torch
     from dq_embedder.loss import compute_corpus_score_stats
 
@@ -1780,19 +1877,45 @@ def run_phase1c_qat_training(
         if device is not None
         else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     )
+    if (
+        resolved_device.type == "cuda"
+        and config.runtime.amp_dtype == "bf16"
+        and hasattr(torch.cuda, "is_bf16_supported")
+        and not bool(torch.cuda.is_bf16_supported())
+    ):
+        raise RuntimeError(
+            "amp_dtype='bf16' requested, but current CUDA GPU does not support native BF16"
+        )
+
     lambda_ad = (
         config.loss.lambda_ad if lambda_ad_override is None else float(lambda_ad_override)
     )
     if lambda_ad < 0.0:
         raise ValueError(f"lambda_ad must be non-negative, got {lambda_ad}")
 
+    target_epochs = config.training.epochs if epochs_override is None else epochs_override
+    if isinstance(target_epochs, bool) or not isinstance(target_epochs, int) or target_epochs <= 0:
+        raise ValueError(f"epochs must be a positive integer, got {target_epochs!r}")
+
+    overlap_langs = sorted(
+        set(config.data.languages) & set(config.data.heldout_eval_languages)
+    )
+    if overlap_langs:
+        raise ValueError(
+            f"Heldout evaluation-only languages {overlap_langs} must be disjoint from "
+            f"training languages (Fail-Loud per D-011)"
+        )
+
     checkpoints_dir = Path(config.paths.checkpoints_dir)
     checkpoints_dir.mkdir(parents=True, exist_ok=True)
-    latest_ckpt_path = checkpoints_dir / "phase1c_latest.pt"
+    ckpt_prefix = config.training.checkpoint_prefix
+    latest_ckpt_path = checkpoints_dir / f"{ckpt_prefix}_latest.pt"
 
     corpus_stats = compute_corpus_score_stats(
         config.paths.shards_dir,
         extract_manifest_filename=config.teacher_extract.extract_manifest_filename,
+        allowed_languages=config.data.languages,
+        excluded_languages=config.data.heldout_eval_languages,
     )
 
     tokenizer = (
@@ -1844,8 +1967,9 @@ def run_phase1c_qat_training(
                 multinomial_alpha=config.data.multinomial_alpha,
                 seed=config.training.seed,
                 epoch=ep,
+                forbidden_languages=config.data.heldout_eval_languages,
             )
-            for ep in range(config.training.epochs)
+            for ep in range(target_epochs)
         ]
         total_planned_steps = sum(len(ep_batches) for ep_batches in epoch_schedules)
         if total_planned_steps <= 0:
@@ -1901,14 +2025,14 @@ def run_phase1c_qat_training(
 
         epoch_ckpt_paths: list[Path] = []
         for prev_ep in range(start_epoch):
-            existing_ep_ckpt = checkpoints_dir / f"phase1c_epoch_{prev_ep + 1}.pt"
+            existing_ep_ckpt = checkpoints_dir / f"{ckpt_prefix}_epoch_{prev_ep + 1}.pt"
             if existing_ep_ckpt.is_file():
                 epoch_ckpt_paths.append(existing_ep_ckpt)
 
         completed_epochs = start_epoch
         reached_step_cap = False
 
-        for ep_idx in range(start_epoch, config.training.epochs):
+        for ep_idx in range(start_epoch, target_epochs):
             ep_batches = epoch_schedules[ep_idx]
             begin_offset = start_batch_offset if ep_idx == start_epoch else 0
 
@@ -1939,6 +2063,25 @@ def run_phase1c_qat_training(
                 global_step = next_step
                 if metrics.was_step_skipped:
                     skipped_steps += 1
+
+                if (
+                    progress_fn is not None
+                    and progress_every_steps > 0
+                    and (
+                        global_step == 1
+                        or (global_step % progress_every_steps) == 0
+                        or global_step == total_planned_steps
+                    )
+                ):
+                    elapsed_now = time.perf_counter() - started
+                    progress_fn(
+                        f"[QAT ep {ep_idx + 1}/{target_epochs} | step {global_step}/{total_planned_steps}] "
+                        f"lang={metrics.lang} loss={metrics.loss_total:.4f} "
+                        f"(sd={metrics.loss_sd_kl:.4f}, nce={metrics.loss_mp_nce:.4f}, "
+                        f"quarto={metrics.loss_quarto:.4f}, ad={metrics.loss_ad_kl:.4f}) "
+                        f"gnorm={metrics.grad_norm:.3f} lr={metrics.lr_linear:.2e} "
+                        f"elapsed={elapsed_now:.1f}s"
+                    )
 
                 is_periodic_save = (global_step % config.training.save_every_steps) == 0
                 if is_periodic_save:
@@ -1989,7 +2132,7 @@ def run_phase1c_qat_training(
                 shard_id=ep_batches[-1].shard_numeric_id,
                 record_offset=0,
             )
-            ep_ckpt_path = checkpoints_dir / f"phase1c_epoch_{completed_epochs}.pt"
+            ep_ckpt_path = checkpoints_dir / f"{ckpt_prefix}_epoch_{completed_epochs}.pt"
             _save_full_qat_checkpoint_atomic(
                 checkpoint_path=ep_ckpt_path,
                 student_model=student_model,
@@ -2018,7 +2161,7 @@ def run_phase1c_qat_training(
         if epoch_ckpt_paths:
             merge_k = min(config.training.merge_last_k_epochs, len(epoch_ckpt_paths))
             selected_for_merge = epoch_ckpt_paths[-merge_k:]
-            merged_dest = checkpoints_dir / "phase1c_merged_recalibrated.pt"
+            merged_dest = checkpoints_dir / f"{ckpt_prefix}_merged_recalibrated.pt"
             _merge_multiple_epoch_checkpoints(
                 selected_for_merge,
                 output_merged_path=merged_dest,
@@ -2050,7 +2193,7 @@ def run_phase1c_qat_training(
         )
         save_json_atomic(
             serialize_train_summary(summary),
-            Path(config.storage.logs_dir) / "phase1c_train_summary.json",
+            Path(config.storage.logs_dir) / f"{ckpt_prefix}_train_summary.json",
         )
         return summary
     finally:
@@ -2061,3 +2204,7 @@ def run_phase1c_qat_training(
         gc.collect()
         if resolved_device.type == "cuda":
             torch.cuda.empty_cache()
+
+
+run_qat_dryrun = run_phase1c_dryrun
+run_qat_training = run_phase1c_qat_training
