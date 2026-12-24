@@ -1,0 +1,11 @@
+[package]
+name = "dq_embedder_rs"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency pure std Rust GGUF v3 (Q4_K/Q3_K/F32) inference and parity engine for DQ-embedder"
+
+[[bin]]
+name = "dq-embedder-rs"
+path = "src/main.rs"
+
+[dependencies]

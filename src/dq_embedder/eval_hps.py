@@ -840,14 +840,16 @@ def evaluate_judged_pool_hps(
     evaluated_seen = tuple(lang for lang in languages if lang in per_lang_metrics)
     evaluated_heldout = tuple(lang for lang in heldout_eval_languages if lang in per_lang_metrics)
 
-    seen_total_q = sum(per_lang_metrics[l].num_queries for l in evaluated_seen)
+    seen_total_q = sum(per_lang_metrics[lang_code].num_queries for lang_code in evaluated_seen)
     seen_macro_ndcg = (
-        sum(per_lang_metrics[l].ndcg_at_10 for l in evaluated_seen) / float(len(evaluated_seen))
+        sum(per_lang_metrics[lang_code].ndcg_at_10 for lang_code in evaluated_seen)
+        / float(len(evaluated_seen))
         if evaluated_seen
         else None
     )
     seen_macro_mrr = (
-        sum(per_lang_metrics[l].mrr_at_10 for l in evaluated_seen) / float(len(evaluated_seen))
+        sum(per_lang_metrics[lang_code].mrr_at_10 for lang_code in evaluated_seen)
+        / float(len(evaluated_seen))
         if evaluated_seen
         else None
     )
@@ -862,15 +864,17 @@ def evaluate_judged_pool_hps(
         else None
     )
 
-    heldout_total_q = sum(per_lang_metrics[l].num_queries for l in evaluated_heldout)
+    heldout_total_q = sum(
+        per_lang_metrics[lang_code].num_queries for lang_code in evaluated_heldout
+    )
     heldout_macro_ndcg = (
-        sum(per_lang_metrics[l].ndcg_at_10 for l in evaluated_heldout)
+        sum(per_lang_metrics[lang_code].ndcg_at_10 for lang_code in evaluated_heldout)
         / float(len(evaluated_heldout))
         if evaluated_heldout
         else None
     )
     heldout_macro_mrr = (
-        sum(per_lang_metrics[l].mrr_at_10 for l in evaluated_heldout)
+        sum(per_lang_metrics[lang_code].mrr_at_10 for lang_code in evaluated_heldout)
         / float(len(evaluated_heldout))
         if evaluated_heldout
         else None
@@ -1610,7 +1614,9 @@ def format_multilingual_comparison_table(eval_summary: Mapping[str, Any]) -> str
             f"{held_n_str:>12} | {held_m_str:>11} | {held_ci:<26}"
         )
 
-    all_ordered_langs = seen_langs + [l for l in heldout_langs if l not in seen_langs]
+    all_ordered_langs = seen_langs + [
+        lang_code for lang_code in heldout_langs if lang_code not in seen_langs
+    ]
     if all_ordered_langs:
         model_labels = [str(lbl) for lbl, ent in judged_map.items() if isinstance(ent, Mapping)]
         lines.append("")

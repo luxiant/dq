@@ -36,6 +36,10 @@ artifacts/
 formal/.lake/
 .lake/
 
+# Rust build artifacts
+rust/**/target/
+target/
+
 # Python caches and virtual environments
 __pycache__/
 *.py[cod]

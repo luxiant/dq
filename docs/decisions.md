@@ -1,6 +1,6 @@
 # DQ-embedder 설계 정본 (Architecture & Design Decisions)
 
-이 문서는 `DQ-embedder` 프로젝트의 확정 설계 결정(`D-001` ~ `D-011`)과 단계별 검증 실측 기록을 관리하는 단일 정본(Single Source of Truth)이다.
+이 문서는 `DQ-embedder` 프로젝트의 확정 설계 결정(`D-001` ~ `D-012`)과 단계별 검증 실측 기록을 관리하는 단일 정본(Single Source of Truth)이다.
 모든 `.agents/rules/` 규율 문서, `formal/` 순수 Lean 4 명세 및 `dq_oracle` JSON Reference Oracle, 그리고 후속 Python 구현은 본 문서를 기준으로 동기화한다.
 
 ---
@@ -196,6 +196,22 @@ Phase 1-C CJK 시범 학습 및 `ko` Full-Corpus Go 판정을 바탕으로, Phas
 
 ---
 
+## D-012: Phase 3 표준 GGUF v3 `Q4_K`/`Q3_K` 익스포트 및 외부 크레이트 0개 경량 순수 `std` Rust 추론기
+
+Phase 2-C 다국어 18개 언어 Go 판정 산출물(`checkpoints_phase2/phase2c_merged_recalibrated.pt`)을 배포·검증하기 위한 Phase 3 익스포트 포맷 및 로컬 CPU 추론 엔진 규약을 아래와 같이 확정한다.
+
+- **`candle` / `llama.cpp` 100% 호환 표준 GGUF v3 포맷:**
+  - 바이너리 컨테이너는 표준 GGUF v3(`magic = "GGUF"`, `version = 3`, `general.alignment = 32` 바이트 정렬, GGML 역순 차원 `[ne0, ne1] = [in_features, out_features]`)를 엄수하며, 텐서 타입은 표준 GGML 코드(`GGML_TYPE_F32 = 0`, `GGML_TYPE_Q3_K = 11`, `GGML_TYPE_Q4_K = 12`)만 사용한다.
+  - `D-003`·`D-010`의 `G = 32` 대칭 LSQ 격자를 표준 GGML K-Quant 슈퍼블록(`QK_K = 256`)으로 무손실 구조 매핑한다:
+    - **`BlockQ4K` (`144B`):** `d(f16, 2B)` + `dmin(f16, 2B)` + `scales([u8; 12])` + `qs([u8; 128])`. 대칭 정수 코드 `q_sym ∈ [-8, 7]`을 `q_u4 = q_sym + 8 ∈ [0, 15]`로 평행 이동하고 `d = max(s_b) / 63`, `dmin = 8 * d`, `sc = m = round(s_b / d)`로 패킹해 역양자화 시 `d * sc * q_u4 - dmin * m = (d * sc) * (q_u4 - 8)` 대칭 격자를 복원한다.
+    - **`BlockQ3K` (`110B`):** `hmask([u8; 32])` + `qs([u8; 64])` + `scales([u8; 12])` + `d(f16, 2B)`. `G = 32` 블록 스케일을 인접한 16-원소 서브블록 쌍(`2g`, `2g + 1`)에 동일 매핑하고 `d = max(s_b) / 31`, `sc_signed = round(s_b / d) ∈ [0, 31]` (`+32` 오프셋 6비트 패킹), `q_u3 = q_sym + 4 ∈ [0, 7]` (`2`비트 `qs` + `1`비트 `hmask`)로 패킹한다.
+    - 보조 임베딩(`token_type_embeddings`), 모든 `LayerNorm` 가중치·바이어스, 선형 투영 바이어스는 비양자화 `GGML_TYPE_F32`로 보존하며, 익스포트 시 모든 양자화 텐서의 패킹 후 역양자화 복원 코사인 유사도(`>= 0.9995`)를 자동 검증하고 미분류·누락 텐서 발견 시 즉시 Fail-Loud 차단한다.
+- **외부 크레이트 0개 순수 `std` Rust 추론·패리티·벤치마크 엔진 (`rust/dq_embedder_rs`):**
+  - `candle` 등 대형 ML 의존성의 빌드 무게를 피하기 위해 기본 Rust 추론기(`Cargo.toml`의 `[dependencies]` 완전 공백)는 **순수 `std`만** 사용해 구현한다.
+  - `std::thread::scope` 기반 출력 행 분할 멀티스레드 직접 역양자화-내적(fused dequant-dot) 행렬곱과 **FP32 HPS** 순전파(Q4_K 단어 임베딩 룩업 + F32 `token_type_embeddings` + `LayerNorm` + 12층 RoPE Multi-Head Self-Attention + GEGLU FFN + Post-LayerNorm + `[CLS]` 풀링 + FP32 L2 정규화)로 18개 언어 골든 벡터(`parity_golden_vectors.json`) 수치 패리티 및 로컬 CPU 지연 시간·처리량·`VmRSS`/`VmHWM` 메모리 벤치마크를 먼저 완료하며, 필요 시 후속 단계에서 별도 피처로 선택적 `candle` 교차 검증을 분리 수행한다.
+
+---
+
 ## 검증 실측 기록 (Verification Records)
 
 ### Phase 0 CPU 전체 단위·차분 검증 실측 결과
@@ -242,3 +258,30 @@ Phase 1-C CJK 시범 학습 및 `ko` Full-Corpus Go 판정을 바탕으로, Phas
     2. `2_ptq_step0_mse`: nDCG@10 **`0.6125`**, MRR@10 **`0.6951`**
     3. `3_qat_final_epoch`: nDCG@10 **`0.6374`**, MRR@10 **`0.6950`**
     4. **`4_qat_merged_recalibrated`: nDCG@10 `0.6399`** (원본 FP16 대비 **`+0.0122`** 향상), MRR@10 **`0.6962`**
+
+### Phase 2-C Colab L4 BF16 16개 언어 본 학습 및 18개 언어 FP32 HPS 최종 평가 실측 결과 (Go 판정)
+
+- **L4 10스텝 BF16 드라이런 실측 (NVIDIA L4 `22.03 GB` VRAM, `amp_dtype = bf16`, `micro_batch_size = 2`, `eval_batch_size = 32`, `full_corpus_eval_batch_size = 128`):**
+  - **6대 합격 게이트:** 전원 통과 (`all_gates_passed = true`)
+  - **메모리 및 기울기 보정:** 피크 VRAM **`11,746.37 MB`** (VRAM 여유율 **`47.94%`**), `lambda_ad = 0.5` (`grad_ad / grad_sd = 14.31%`), 체크포인트 재개 다음 스텝 손실 차 **`0.0`**.
+- **L4 BF16 본 학습 실측 (16개 학습 언어, `effective_batch_size = 64`, `epochs = 2`, `lambda_ad = 0.5`):**
+  - **완주 지표:** 16개 언어 2에폭 **1,270스텝** 무중단 완주, 총 소요 시간 **`56,836.39s`** (`15h 47m 16s`), 스킵 스텝 **`0`건**.
+  - **손실 수렴 추이:** `QUARTO` **`0.4407 → 0.0098`**, `L_AD` **`0.0738 → 0.0344`**.
+  - **최종 병합·재보정 체크포인트:** `checkpoints_phase2/phase2c_merged_recalibrated.pt`.
+- **최종 FP32 HPS 18개 언어 Judged-Pool 4종 비교 실측 결과 (Go 판정):**
+  - **Seen 16개 학습 언어 (`ar, bn, en, es, fa, fi, fr, hi, id, ja, ko, ru, sw, te, th, zh`):**
+    1. `1_fp16_original` (기준선): Macro nDCG@10 **`0.8433`** (Macro MRR@10 **`0.8280`**)
+    2. `2_ptq_step0_mse`: Macro nDCG@10 **`0.8387`** (Paired Bootstrap 95% CI: `-0.0040 [-0.0056, -0.0023]`)
+    3. `3_qat_final_epoch`: Macro nDCG@10 **`0.8537`** (Paired Bootstrap 95% CI: `+0.0108 [+0.0091, +0.0126]`)
+    4. **`4_qat_merged_recalibrated`: Macro nDCG@10 `0.8537`** (Macro MRR@10 **`0.8392`**, Paired Bootstrap 95% CI **`+0.0109 [+0.0091, +0.0127]`** 통계적 유의 향상)
+  - **Held-out 봉인 2개 미학습 언어 (`de`, `yo`):**
+    1. `1_fp16_original` (기준선): Macro nDCG@10 **`0.8381`** (Macro MRR@10 **`0.8052`**)
+    2. `2_ptq_step0_mse`: Macro nDCG@10 **`0.8284`**
+    3. `3_qat_final_epoch`: Macro nDCG@10 **`0.8462`**
+    4. **`4_qat_merged_recalibrated`: Macro nDCG@10 `0.8457`** (Macro MRR@10 **`0.8190`**, Paired Bootstrap 95% CI **`+0.0049 [-0.0058, +0.0166]`**, 망각 **`0`**; `de` **`0.7878 → 0.7893`**, `yo` **`0.8883 → 0.9021`**)
+  - **언어별 종합:** 전체 18개 언어 중 **17개 언어에서 원본 FP16 기준선 상회** (`te`만 `0.9952 → 0.9942`로 천장 포화 구간 유지).
+- **4개 다문자 언어 Full-Corpus 전수 검색 평가 (총 `4,186,354`문서, Top-100 Streaming FP32 HPS, 총 소요 시간 `3h 59m 35s`, `1_fp16_original` → `4_qat_merged_recalibrated`):**
+  - `ko` (`1,486,752`문서): nDCG@10 **`0.6277 → 0.6405`** (**`+1.28%p`**)
+  - `ar` (`2,061,414`문서): nDCG@10 **`0.7149 → 0.7199`** (**`+0.50%p`**)
+  - `hi` (`506,264`문서): nDCG@10 **`0.5174 → 0.5350`** (**`+1.76%p`**, Paired Bootstrap 95% CI **`[+0.0004, +0.0349]`** 통계적 유의 향상)
+  - `sw` (`131,924`문서): nDCG@10 **`0.6967 → 0.7056`** (**`+0.89%p`**)
