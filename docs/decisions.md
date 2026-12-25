@@ -209,6 +209,10 @@ Phase 2-C 다국어 18개 언어 Go 판정 산출물(`checkpoints_phase2/phase2c
 - **외부 크레이트 0개 순수 `std` Rust 추론·패리티·벤치마크 엔진 (`rust/dq_embedder_rs`):**
   - `candle` 등 대형 ML 의존성의 빌드 무게를 피하기 위해 기본 Rust 추론기(`Cargo.toml`의 `[dependencies]` 완전 공백)는 **순수 `std`만** 사용해 구현한다.
   - `std::thread::scope` 기반 출력 행 분할 멀티스레드 직접 역양자화-내적(fused dequant-dot) 행렬곱과 **FP32 HPS** 순전파(Q4_K 단어 임베딩 룩업 + F32 `token_type_embeddings` + `LayerNorm` + 12층 RoPE Multi-Head Self-Attention + GEGLU FFN + Post-LayerNorm + `[CLS]` 풀링 + FP32 L2 정규화)로 18개 언어 골든 벡터(`parity_golden_vectors.json`) 수치 패리티 및 로컬 CPU 지연 시간·처리량·`VmRSS`/`VmHWM` 메모리 벤치마크를 먼저 완료하며, 필요 시 후속 단계에서 별도 피처로 선택적 `candle` 교차 검증을 분리 수행한다.
+- **Phase 3-B / 3-C 실측 요약 및 `potato-rag` v1.0 오픈소스 공개 결정:**
+  - **Phase 3-B (무료 Colab CPU GGUF v3 익스포트):** `phase2c_merged_recalibrated.pt`로부터 **`156.03 MiB`** (`163,611,552 B`, 원본 FP16 `611 MB` 대비 **74.5% 절감**, SHA256 `5a167046ac2ba0e283007ab677e4801e25aef1590cf1933f4f7fd77984efa7aa`) 표준 GGUF v3 단일 파일(`136`개 텐서: `Q4_K` 31개, `Q3_K` 18개, `F32` 87개; 양자화 텐서 49개 복원 코사인 최소 `0.999886` / 평균 `0.999955`) 및 18개 언어 24문장 골든 벡터 추출 완료.
+  - **Phase 3-C (로컬 CPU 순수 `std` Rust `dq-embedder-rs` 검증):** 콜드 스타트 **`175.29 ms`**, 상주 메모리 **`VmRSS = 160.61 MiB`** (`VmHWM = 532.75 MiB`), 18개 언어 24문장 PyTorch↔Rust 코사인 유사도 평균 **`0.999758`** / 최소 **`0.999564`** (최대 절대 오차 `0.004405`), 14스레드 스칼라 참조 추론 `batch=1, seq=32` 평균 `202.90 ms` (`seq=128` 평균 `805.72 ms`) 실측 완료.
+  - **`potato-rag` v1.0 공개 패키징:** Apache-2.0 라이선스 하에 표준 GGUF v3(`potato-rag-q4k-q3k.gguf`)와 동일한 QAT 양자화 격자로 이산화된 네이티브 `transformers >= 5.18` `GteModel` FP16 `model.safetensors`(`trust_remote_code=False` 및 `sentence-transformers` CLS+Normalize 메타데이터 포함, 재로드 패리티 `>= 0.999` 강제)를 단일 Hugging Face 저장소에 동시 배포한다. `dq-embedder-rs`의 SIMD(`AVX2`/`AVX-512`/`NEON`) 및 타일 GEMM 처리량 최적화는 메모리·패리티 기준선이 고정된 이후인 **v1.1** 로드맵으로 연기한다.
 
 ---
 
