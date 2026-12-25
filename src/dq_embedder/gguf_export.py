@@ -21,7 +21,7 @@ import re
 import struct
 import tempfile
 import time
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO, TypeVar
 
 from dq_embedder.config import (
     SUBBLOCK_SIZE_DEFAULT,
@@ -81,15 +81,53 @@ F16_MAX_FINITE: float = 65504.0
 Q4K_MAX_SAFE_D: float = F16_MAX_FINITE / 8.0  # 8188.0 so dmin = 8 * d never overflows f16
 MIN_RECONSTRUCTION_COSINE_DEFAULT: float = 0.9995
 
+_T = TypeVar("_T")
+_S = TypeVar("_S")
+
 _KNOWN_CONSTANT_BUFFER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:[\w]+\.)*embeddings\.token_type_ids$"),
     re.compile(r"^(?:[\w]+\.)*embeddings\.position_ids$"),
-    re.compile(r"^(?:[\w]+\.)*rotary_emb\.inv_freq$"),
+    re.compile(r"^(?:[\w]+\.)*rotary_emb\.(?:original_)?inv_freq$"),
 )
 
 _LAYER_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:[\w]+\.)*layers\.(\d+)\.(.+)$"),
     re.compile(r"^(?:[\w]+\.)*encoder\.layer\.(\d+)\.(.+)$"),
+)
+
+_ATTN_LAYERNORM_SUBPATHS: frozenset[str] = frozenset({
+    "attn_ln",
+    "attn_layernorm",
+    "attn_layer_norm",
+    "post_attention_layernorm",
+    "post_self_attn_layernorm",
+    "input_layernorm",
+    "attention_layernorm",
+    "self_attn_layer_norm",
+    "attention.LayerNorm",
+    "attention.output.LayerNorm",
+})
+
+_MLP_LAYERNORM_SUBPATHS: frozenset[str] = frozenset({
+    "mlp_ln",
+    "post_mlp_layernorm",
+    "post_feedforward_layernorm",
+    "post_ffn_layernorm",
+    "mlp_layernorm",
+    "ffn_layernorm",
+    "feedforward_layernorm",
+    "mlp_layer_norm",
+    "ffn_layer_norm",
+    "final_layer_norm",
+    "output.LayerNorm",
+})
+
+_POST_LN_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "attn_ln",
+    "mlp_ln",
+    "post_mlp_layernorm",
+    "post_feedforward_layernorm",
+    "post_ffn_layernorm",
 )
 
 
@@ -1395,14 +1433,7 @@ def classify_master_weight_key(
             "attention.output.dense",
         }:
             return ("layer", layer_idx, "o", kind)
-        if subpath in {
-            "attn_ln",
-            "input_layernorm",
-            "attention_layernorm",
-            "self_attn_layer_norm",
-            "attention.LayerNorm",
-            "attention.output.LayerNorm",
-        }:
+        if subpath in _ATTN_LAYERNORM_SUBPATHS:
             return ("layer", layer_idx, "attn_ln", kind)
         if subpath == "mlp.up_gate_proj":
             return ("layer", layer_idx, "up_gate", kind)
@@ -1414,17 +1445,781 @@ def classify_master_weight_key(
             return ("layer", layer_idx, "gate", kind)
         if subpath in {"mlp.down_proj", "mlp.fc2", "output.dense"}:
             return ("layer", layer_idx, "down", kind)
-        if subpath in {
-            "mlp_ln",
-            "post_attention_layernorm",
-            "mlp_layernorm",
-            "final_layer_norm",
-            "output.LayerNorm",
-        }:
+        if subpath in _MLP_LAYERNORM_SUBPATHS:
             return ("layer", layer_idx, "mlp_ln", kind)
         return None
 
     return None
+
+
+def _pair_and_validate_quant_scales(
+    master_weights: Mapping[str, _T],
+    quant_scales: Mapping[str, _S],
+) -> dict[str, tuple[str, _S]]:
+    """양자화 스케일 키(`*.group_scales` / `*.quant_scale`)를 마스터 가중치 키와 1:1 매칭하고 고아·중복 키를 차단한다."""
+    scale_by_weight_key: dict[str, tuple[str, _S]] = {}
+    for scale_key, scale_tensor in quant_scales.items():
+        if scale_key.endswith(".group_scales"):
+            paired_w = f"{scale_key[:-len('.group_scales')]}.weight"
+        elif scale_key.endswith(".quant_scale"):
+            paired_w = f"{scale_key[:-len('.quant_scale')]}.weight"
+        else:
+            raise ValueError(f"Unrecognized quant_scales key format (Fail-Loud): {scale_key!r}")
+        if paired_w not in master_weights:
+            raise ValueError(
+                f"Orphan quant_scales entry {scale_key!r} without master_weights[{paired_w!r}]"
+            )
+        if paired_w in scale_by_weight_key:
+            raise ValueError(
+                f"Duplicate quant_scales entries for {paired_w!r}: "
+                f"{scale_by_weight_key[paired_w][0]!r} vs {scale_key!r}"
+            )
+        scale_by_weight_key[paired_w] = (scale_key, scale_tensor)
+    return scale_by_weight_key
+
+
+def organize_and_validate_master_weight_slots(
+    master_weights: Mapping[str, _T],
+    num_layers: int,
+) -> tuple[dict[str, tuple[str, _T]], list[dict[str, tuple[str, _T]]], list[str]]:
+    """`master_weights`를 정준 임베딩·레이어 슬롯으로 분류하고 미분류·중복·필수 슬롯(`attn_ln`/`mlp_ln` 등) 누락을 검증한다."""
+    if isinstance(num_layers, bool) or num_layers <= 0:
+        raise ValueError(f"num_layers must be positive, got {num_layers!r}")
+
+    emb_slots: dict[str, tuple[str, _T]] = {}
+    layer_slots: list[dict[str, tuple[str, _T]]] = [{} for _ in range(num_layers)]
+    skipped_buffers: list[str] = []
+    unclassified_keys: list[str] = []
+
+    for key, tensor in master_weights.items():
+        classified = classify_master_weight_key(key, num_layers)
+        if classified is None:
+            unclassified_keys.append(key)
+            continue
+        cat, layer_idx, slot, kind = classified
+        if cat == "buffer":
+            skipped_buffers.append(key)
+            continue
+        slot_id = f"{slot}.{kind}"
+        if cat == "embedding":
+            if slot_id in emb_slots:
+                raise ValueError(
+                    f"Duplicate embedding tensor slot {slot_id!r}: {emb_slots[slot_id][0]!r} vs {key!r}"
+                )
+            emb_slots[slot_id] = (key, tensor)
+        elif cat == "layer":
+            assert layer_idx is not None
+            if slot_id in layer_slots[layer_idx]:
+                raise ValueError(
+                    f"Duplicate layer {layer_idx} slot {slot_id!r}: "
+                    f"{layer_slots[layer_idx][slot_id][0]!r} vs {key!r}"
+                )
+            layer_slots[layer_idx][slot_id] = (key, tensor)
+
+    if unclassified_keys:
+        raise ValueError(
+            f"Unclassified master_weights tensor(s) detected during GGUF export (Fail-Loud): "
+            f"{sorted(unclassified_keys)}"
+        )
+
+    for required_emb in ("word_embeddings.weight", "LayerNorm.weight", "LayerNorm.bias"):
+        if required_emb not in emb_slots:
+            raise ValueError(f"Missing required embedding tensor slot: {required_emb!r}")
+
+    allowed_emb_slots = {
+        "word_embeddings.weight",
+        "token_type_embeddings.weight",
+        "LayerNorm.weight",
+        "LayerNorm.bias",
+    }
+    unexpected_emb_slots = sorted(set(emb_slots.keys()) - allowed_emb_slots)
+    if unexpected_emb_slots:
+        raise ValueError(f"Unexpected embedding slot(s) in master_weights: {unexpected_emb_slots}")
+
+    observed_bias_flags: tuple[bool, bool, bool, bool] | None = None
+    for layer_idx in range(num_layers):
+        lmap = layer_slots[layer_idx]
+        expected_layer_slots: set[str] = set()
+
+        # 1. Attention QKV
+        if "qkv.weight" in lmap:
+            if any(
+                k in lmap
+                for k in ("q.weight", "k.weight", "v.weight", "q.bias", "k.bias", "v.bias")
+            ):
+                raise ValueError(f"Layer {layer_idx} mixes fused qkv and split q/k/v projections")
+            expected_layer_slots.add("qkv.weight")
+            has_qkv_bias = "qkv.bias" in lmap
+            if has_qkv_bias:
+                expected_layer_slots.add("qkv.bias")
+        else:
+            if "qkv.bias" in lmap:
+                raise ValueError(f"Layer {layer_idx} has orphan qkv.bias without qkv.weight")
+            for req_qkv in ("q.weight", "k.weight", "v.weight"):
+                if req_qkv not in lmap:
+                    raise ValueError(
+                        f"Layer {layer_idx} missing required attention projection {req_qkv!r}"
+                    )
+                expected_layer_slots.add(req_qkv)
+            bias_presence = tuple(bk in lmap for bk in ("q.bias", "k.bias", "v.bias"))
+            if any(bias_presence) and not all(bias_presence):
+                raise ValueError(
+                    f"Layer {layer_idx} has inconsistent partial Q/K/V biases: {bias_presence}"
+                )
+            has_qkv_bias = all(bias_presence)
+            if has_qkv_bias:
+                expected_layer_slots.update(("q.bias", "k.bias", "v.bias"))
+
+        # 2. Attention Output
+        if "o.weight" not in lmap:
+            raise ValueError(f"Layer {layer_idx} missing required attn.o.weight")
+        expected_layer_slots.add("o.weight")
+        has_o_bias = "o.bias" in lmap
+        if has_o_bias:
+            expected_layer_slots.add("o.bias")
+
+        # 3. Attention LayerNorm (`layers.{i}.attn_ln.{weight,bias}`)
+        for ln_part in ("attn_ln.weight", "attn_ln.bias"):
+            if ln_part not in lmap:
+                raise ValueError(
+                    f"Layer {layer_idx} missing required layers.{layer_idx}.{ln_part}"
+                )
+            expected_layer_slots.add(ln_part)
+
+        # 4. MLP Up+Gate
+        if "up_gate.weight" in lmap and "gate_up.weight" in lmap:
+            raise ValueError(
+                f"Layer {layer_idx} has conflicting fused up_gate.weight and gate_up.weight"
+            )
+        if "up_gate.weight" in lmap or "gate_up.weight" in lmap:
+            ug_slot = "gate_up" if "gate_up.weight" in lmap else "up_gate"
+            other_ug_bias = "up_gate.bias" if ug_slot == "gate_up" else "gate_up.bias"
+            if any(
+                k in lmap
+                for k in ("up.weight", "gate.weight", "up.bias", "gate.bias", other_ug_bias)
+            ):
+                raise ValueError(f"Layer {layer_idx} mixes fused {ug_slot} and split up/gate")
+            expected_layer_slots.add(f"{ug_slot}.weight")
+            has_ug_bias = f"{ug_slot}.bias" in lmap
+            if has_ug_bias:
+                expected_layer_slots.add(f"{ug_slot}.bias")
+        else:
+            if "up_gate.bias" in lmap or "gate_up.bias" in lmap:
+                raise ValueError(
+                    f"Layer {layer_idx} has orphan fused up_gate/gate_up bias without weight"
+                )
+            for req_ug in ("up.weight", "gate.weight"):
+                if req_ug not in lmap:
+                    raise ValueError(
+                        f"Layer {layer_idx} missing required MLP projection {req_ug!r}"
+                    )
+                expected_layer_slots.add(req_ug)
+            ug_bias_presence = ("up.bias" in lmap, "gate.bias" in lmap)
+            if any(ug_bias_presence) and not all(ug_bias_presence):
+                raise ValueError(
+                    f"Layer {layer_idx} has inconsistent partial up/gate biases: {ug_bias_presence}"
+                )
+            has_ug_bias = all(ug_bias_presence)
+            if has_ug_bias:
+                expected_layer_slots.update(("up.bias", "gate.bias"))
+
+        # 5. MLP Down
+        if "down.weight" not in lmap:
+            raise ValueError(f"Layer {layer_idx} missing required mlp.down.weight")
+        expected_layer_slots.add("down.weight")
+        has_down_bias = "down.bias" in lmap
+        if has_down_bias:
+            expected_layer_slots.add("down.bias")
+
+        # 6. MLP LayerNorm (`layers.{i}.mlp_ln.{weight,bias}`)
+        for ln_part in ("mlp_ln.weight", "mlp_ln.bias"):
+            if ln_part not in lmap:
+                raise ValueError(
+                    f"Layer {layer_idx} missing required layers.{layer_idx}.{ln_part}"
+                )
+            expected_layer_slots.add(ln_part)
+
+        unexpected_layer_slots = sorted(set(lmap.keys()) - expected_layer_slots)
+        if unexpected_layer_slots:
+            raise ValueError(
+                f"Layer {layer_idx} contains unexpected/orphan slot(s): {unexpected_layer_slots}"
+            )
+
+        layer_bias_tuple = (has_qkv_bias, has_o_bias, has_ug_bias, has_down_bias)
+        if observed_bias_flags is None:
+            observed_bias_flags = layer_bias_tuple
+        elif observed_bias_flags != layer_bias_tuple:
+            raise ValueError(
+                f"Inconsistent bias presence across Transformer layers: layer 0 {observed_bias_flags} "
+                f"vs layer {layer_idx} {layer_bias_tuple}"
+            )
+
+    return emb_slots, layer_slots, skipped_buffers
+
+
+def export_master_weights_to_gguf_stdlib(
+    master_weights: Mapping[str, tuple[tuple[int, ...], Sequence[float]]],
+    quant_scales: Mapping[str, tuple[tuple[int, ...], Sequence[float]]],
+    output_gguf_path: str | Path,
+    *,
+    hidden_size: int = 256,
+    intermediate_size: int = 512,
+    num_layers: int = 2,
+    num_heads: int = 4,
+    early_layer_cutoff: int = 1,
+    embedding_scheme: str = "Q4_K",
+    attention_scheme: str = "Q4_K",
+    early_linear_scheme: str = "Q4_K",
+    late_ffn_scheme: str = "Q3_K",
+    max_position_embeddings: int = 512,
+    layer_norm_eps: float = 1.0e-12,
+    rope_theta: float = 160000.0,
+    hidden_act: str = "gelu",
+    layer_norm_type: str | None = None,
+    unpad_inputs: bool = True,
+    has_rope: bool = True,
+    model_name: str = "dq-gte-multilingual-base-stdlib-q4k-q3k",
+    min_cosine_similarity: float = MIN_RECONSTRUCTION_COSINE_DEFAULT,
+    report_output_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """외부 ML 패키지 없이(`stdlib` 전용) `master_weights` + `quant_scales`를 정준 GGUF v3로 분류·검증·패킹한다."""
+    started = time.perf_counter()
+    if min_cosine_similarity <= 0.0 or min_cosine_similarity > 1.0:
+        raise ValueError(f"min_cosine_similarity must be in (0.0, 1.0], got {min_cosine_similarity}")
+    validate_superblock_dim(hidden_size, "hidden_size")
+    validate_superblock_dim(intermediate_size, "intermediate_size")
+    if num_heads <= 0 or (hidden_size % num_heads != 0) or ((hidden_size // num_heads) % 2 != 0):
+        raise ValueError(
+            f"Invalid attention head geometry: hidden_size={hidden_size}, num_heads={num_heads}"
+        )
+    if embedding_scheme not in {"Q4_K", "Q3_K", "FP32"}:
+        raise ValueError(f"Unsupported embedding_scheme: {embedding_scheme!r}")
+    for lbl, sch in (
+        ("attention_scheme", attention_scheme),
+        ("early_linear_scheme", early_linear_scheme),
+        ("late_ffn_scheme", late_ffn_scheme),
+    ):
+        if sch not in {"Q4_K", "Q3_K"}:
+            raise ValueError(f"Unsupported {lbl}: {sch!r}")
+
+    scale_by_weight_key = _pair_and_validate_quant_scales(master_weights, quant_scales)
+    emb_slots, layer_slots, skipped_buffers = organize_and_validate_master_weight_slots(
+        master_weights,
+        num_layers,
+    )
+
+    if layer_norm_type is None:
+        has_pre = any("input_layernorm" in k for k in master_weights)
+        has_post = any(
+            any(marker in k for marker in _POST_LN_KEY_SUBSTRINGS) for k in master_weights
+        )
+        resolved_ln_type = "pre" if (has_pre and not has_post) else "post"
+    else:
+        resolved_ln_type = layer_norm_type.strip().lower()
+    if resolved_ln_type not in {"post", "pre"}:
+        raise ValueError(f"Invalid layer_norm_type {resolved_ln_type!r}; expected 'post' or 'pre'")
+
+    def _validate_entry(
+        name: str,
+        entry: tuple[tuple[int, ...], Sequence[float]],
+        expected_rank: int | None = None,
+    ) -> tuple[tuple[int, ...], list[float]]:
+        shape_raw, vals_raw = entry
+        shape = tuple(int(d) for d in shape_raw)
+        if not shape or any(d <= 0 for d in shape):
+            raise ValueError(f"Invalid shape {shape_raw!r} for {name}")
+        if expected_rank is not None and len(shape) != expected_rank:
+            raise ValueError(f"Expected {expected_rank}D tensor for {name}, got shape {shape}")
+        expected_numel = 1
+        for d in shape:
+            expected_numel *= d
+        vals = [float(v) for v in vals_raw]
+        if len(vals) != expected_numel:
+            raise ValueError(
+                f"Value count {len(vals)} != shape product {expected_numel} for {name} ({shape})"
+            )
+        return shape, vals
+
+    consumed_scale_weight_keys: set[str] = set()
+    payloads: list[GgufTensorPayload] = []
+    parity_records: list[TensorExportParityRecord] = []
+
+    def _require_scale(
+        weight_src_key: str,
+        expected_rows: int,
+        expected_cols: int,
+    ) -> tuple[str, list[float]]:
+        if weight_src_key not in scale_by_weight_key:
+            raise ValueError(
+                f"Missing quantization group_scales for quantized tensor {weight_src_key!r} (Fail-Loud)"
+            )
+        consumed_scale_weight_keys.add(weight_src_key)
+        s_key, s_entry = scale_by_weight_key[weight_src_key]
+        s_shape, s_vals = _validate_entry(s_key, s_entry, expected_rank=2)
+        exp_s_shape = (expected_rows, expected_cols // SUBBLOCK_SIZE_DEFAULT)
+        if s_shape != exp_s_shape:
+            raise ValueError(f"{s_key} scales shape {s_shape} != {exp_s_shape}")
+        return s_key, s_vals
+
+    def _pack_quant_2d(
+        canonical_name: str,
+        source_names: tuple[str, ...],
+        rows: int,
+        cols: int,
+        flat_w: Sequence[float],
+        flat_s: Sequence[float],
+        scheme: str,
+    ) -> None:
+        validate_superblock_dim(cols, f"{canonical_name}.in_features")
+        num_sb = (rows * cols) // QK_K
+        qat_ref: list[float] = []
+        for sb_i in range(num_sb):
+            qat_ref.extend(
+                fake_quantize_lsq_superblock_stdlib(
+                    flat_w[sb_i * QK_K : (sb_i + 1) * QK_K],
+                    flat_s[sb_i * 8 : (sb_i + 1) * 8],
+                    scheme,
+                )
+            )
+        packed_bytes = pack_kquant_flat_stdlib(flat_w, flat_s, scheme)
+        reconstructed = dequantize_kquant_bytes_stdlib(packed_bytes, scheme)
+        cos_sim, max_abs_err, rmse = compute_parity_metrics_stdlib(qat_ref, reconstructed)
+        if cos_sim < min_cosine_similarity:
+            raise ValueError(
+                f"Reconstruction cosine similarity {cos_sim:.6f} < {min_cosine_similarity:.6f} "
+                f"for {canonical_name} ({scheme}) — Fail-Loud aborting GGUF export"
+            )
+        ggml_type = GGML_TYPE_Q4_K if scheme == "Q4_K" else GGML_TYPE_Q3_K
+        ggml_dims = (cols, rows)
+        payloads.append(
+            GgufTensorPayload(
+                name=canonical_name,
+                ggml_type=ggml_type,
+                dims=ggml_dims,
+                raw_bytes=packed_bytes,
+            )
+        )
+        parity_records.append(
+            TensorExportParityRecord(
+                canonical_name=canonical_name,
+                source_names=source_names,
+                scheme=scheme,
+                ggml_type=ggml_type,
+                ggml_type_name=GGML_TYPE_NAMES[ggml_type],
+                pytorch_shape=(rows, cols),
+                ggml_dims=ggml_dims,
+                num_elements=rows * cols,
+                byte_size=len(packed_bytes),
+                cosine_similarity=cos_sim,
+                max_abs_error=max_abs_err,
+                rmse=rmse,
+            )
+        )
+
+    def _pack_f32(
+        canonical_name: str,
+        source_names: tuple[str, ...],
+        pt_shape: tuple[int, ...],
+        flat_vals: Sequence[float],
+    ) -> None:
+        if len(pt_shape) == 1:
+            ggml_dims: tuple[int, ...] = (pt_shape[0],)
+        elif len(pt_shape) == 2:
+            ggml_dims = (pt_shape[1], pt_shape[0])
+        else:
+            raise ValueError(f"Unsupported FP32 tensor rank {len(pt_shape)} for {canonical_name}")
+        raw_bytes = pack_f32_flat_stdlib(flat_vals)
+        payloads.append(
+            GgufTensorPayload(
+                name=canonical_name,
+                ggml_type=GGML_TYPE_F32,
+                dims=ggml_dims,
+                raw_bytes=raw_bytes,
+            )
+        )
+        parity_records.append(
+            TensorExportParityRecord(
+                canonical_name=canonical_name,
+                source_names=source_names,
+                scheme="FP32",
+                ggml_type=GGML_TYPE_F32,
+                ggml_type_name="F32",
+                pytorch_shape=pt_shape,
+                ggml_dims=ggml_dims,
+                num_elements=len(flat_vals),
+                byte_size=len(raw_bytes),
+                cosine_similarity=1.0,
+                max_abs_error=0.0,
+                rmse=0.0,
+            )
+        )
+
+    # 1. Embeddings
+    word_w_key, word_entry = emb_slots["word_embeddings.weight"]
+    word_shape, word_vals = _validate_entry(word_w_key, word_entry, expected_rank=2)
+    if word_shape[1] != hidden_size:
+        raise ValueError(
+            f"word_embeddings.weight shape {word_shape} incompatible with hidden_size={hidden_size}"
+        )
+    vocab_size = word_shape[0]
+    if embedding_scheme == "FP32":
+        _pack_f32("embeddings.word_embeddings.weight", (word_w_key,), word_shape, word_vals)
+    else:
+        word_s_key, word_s_vals = _require_scale(word_w_key, vocab_size, hidden_size)
+        _pack_quant_2d(
+            "embeddings.word_embeddings.weight",
+            (word_w_key, word_s_key),
+            vocab_size,
+            hidden_size,
+            word_vals,
+            word_s_vals,
+            embedding_scheme,
+        )
+
+    has_token_type_emb = "token_type_embeddings.weight" in emb_slots
+    type_vocab_size = 0
+    if has_token_type_emb:
+        tt_key, tt_entry = emb_slots["token_type_embeddings.weight"]
+        if tt_key in scale_by_weight_key:
+            raise ValueError("token_type_embeddings must remain unquantized FP32")
+        tt_shape, tt_vals = _validate_entry(tt_key, tt_entry, expected_rank=2)
+        if tt_shape[1] != hidden_size:
+            raise ValueError(
+                f"token_type_embeddings.weight shape {tt_shape} incompatible with hidden_size={hidden_size}"
+            )
+        type_vocab_size = tt_shape[0]
+        _pack_f32("embeddings.token_type_embeddings.weight", (tt_key,), tt_shape, tt_vals)
+
+    ln_w_key, ln_w_entry = emb_slots["LayerNorm.weight"]
+    ln_b_key, ln_b_entry = emb_slots["LayerNorm.bias"]
+    ln_w_shape, ln_w_vals = _validate_entry(ln_w_key, ln_w_entry, expected_rank=1)
+    ln_b_shape, ln_b_vals = _validate_entry(ln_b_key, ln_b_entry, expected_rank=1)
+    if ln_w_shape != (hidden_size,) or ln_b_shape != (hidden_size,):
+        raise ValueError("embeddings.LayerNorm weight/bias shape mismatch")
+    _pack_f32("embeddings.LayerNorm.weight", (ln_w_key,), ln_w_shape, ln_w_vals)
+    _pack_f32("embeddings.LayerNorm.bias", (ln_b_key,), ln_b_shape, ln_b_vals)
+
+    # 2. Layers
+    has_qkv_bias_all = False
+    has_o_bias_all = False
+    has_ug_bias_all = False
+    has_down_bias_all = False
+
+    for layer_idx in range(num_layers):
+        lmap = layer_slots[layer_idx]
+        ffn_scheme = early_linear_scheme if layer_idx < early_layer_cutoff else late_ffn_scheme
+
+        # 2-a. QKV
+        if "qkv.weight" in lmap:
+            qkv_w_key, qkv_w_entry = lmap["qkv.weight"]
+            qkv_shape, qkv_w_vals = _validate_entry(qkv_w_key, qkv_w_entry, expected_rank=2)
+            if qkv_shape != (3 * hidden_size, hidden_size):
+                raise ValueError(
+                    f"Layer {layer_idx} qkv.weight shape {qkv_shape} != ({3 * hidden_size}, {hidden_size})"
+                )
+            qkv_s_key, qkv_s_vals = _require_scale(qkv_w_key, 3 * hidden_size, hidden_size)
+            qkv_sources: tuple[str, ...] = (qkv_w_key, qkv_s_key)
+            has_qkv_bias = "qkv.bias" in lmap
+            if has_qkv_bias:
+                qkv_b_key, qkv_b_entry = lmap["qkv.bias"]
+                qkv_b_shape, qkv_b_vals = _validate_entry(qkv_b_key, qkv_b_entry, expected_rank=1)
+                if qkv_b_shape != (3 * hidden_size,):
+                    raise ValueError(f"Layer {layer_idx} attn.qkv.bias shape mismatch")
+                qkv_b_sources: tuple[str, ...] = (qkv_b_key,)
+        else:
+            qw_key, qw_entry = lmap["q.weight"]
+            kw_key, kw_entry = lmap["k.weight"]
+            vw_key, vw_entry = lmap["v.weight"]
+            qw_shape, qw_vals = _validate_entry(qw_key, qw_entry, expected_rank=2)
+            kw_shape, kw_vals = _validate_entry(kw_key, kw_entry, expected_rank=2)
+            vw_shape, vw_vals = _validate_entry(vw_key, vw_entry, expected_rank=2)
+            for sub_lbl, sub_sh in (("q", qw_shape), ("k", kw_shape), ("v", vw_shape)):
+                if sub_sh != (hidden_size, hidden_size):
+                    raise ValueError(
+                        f"Layer {layer_idx} {sub_lbl}.weight shape {sub_sh} != ({hidden_size}, {hidden_size})"
+                    )
+            qs_key, qs_vals = _require_scale(qw_key, hidden_size, hidden_size)
+            ks_key, ks_vals = _require_scale(kw_key, hidden_size, hidden_size)
+            vs_key, vs_vals = _require_scale(vw_key, hidden_size, hidden_size)
+            qkv_w_vals = qw_vals + kw_vals + vw_vals
+            qkv_s_vals = qs_vals + ks_vals + vs_vals
+            qkv_sources = (qw_key, kw_key, vw_key, qs_key, ks_key, vs_key)
+            has_qkv_bias = "q.bias" in lmap
+            if has_qkv_bias:
+                qb_key, qb_entry = lmap["q.bias"]
+                kb_key, kb_entry = lmap["k.bias"]
+                vb_key, vb_entry = lmap["v.bias"]
+                qb_sh, qb_vals = _validate_entry(qb_key, qb_entry, expected_rank=1)
+                kb_sh, kb_vals = _validate_entry(kb_key, kb_entry, expected_rank=1)
+                vb_sh, vb_vals = _validate_entry(vb_key, vb_entry, expected_rank=1)
+                if (
+                    qb_sh != (hidden_size,)
+                    or kb_sh != (hidden_size,)
+                    or vb_sh != (hidden_size,)
+                ):
+                    raise ValueError(f"Layer {layer_idx} Q/K/V bias shape mismatch")
+                qkv_b_vals = qb_vals + kb_vals + vb_vals
+                qkv_b_sources = (qb_key, kb_key, vb_key)
+
+        _pack_quant_2d(
+            f"layers.{layer_idx}.attn.qkv.weight",
+            qkv_sources,
+            3 * hidden_size,
+            hidden_size,
+            qkv_w_vals,
+            qkv_s_vals,
+            attention_scheme,
+        )
+        if has_qkv_bias:
+            _pack_f32(
+                f"layers.{layer_idx}.attn.qkv.bias",
+                qkv_b_sources,
+                (3 * hidden_size,),
+                qkv_b_vals,
+            )
+
+        # 2-b. Attention Output
+        ow_key, ow_entry = lmap["o.weight"]
+        ow_shape, ow_vals = _validate_entry(ow_key, ow_entry, expected_rank=2)
+        if ow_shape != (hidden_size, hidden_size):
+            raise ValueError(f"Layer {layer_idx} attn.o.weight shape {ow_shape} invalid")
+        os_key, os_vals = _require_scale(ow_key, hidden_size, hidden_size)
+        _pack_quant_2d(
+            f"layers.{layer_idx}.attn.o.weight",
+            (ow_key, os_key),
+            hidden_size,
+            hidden_size,
+            ow_vals,
+            os_vals,
+            attention_scheme,
+        )
+        has_o_bias = "o.bias" in lmap
+        if has_o_bias:
+            ob_key, ob_entry = lmap["o.bias"]
+            ob_shape, ob_vals = _validate_entry(ob_key, ob_entry, expected_rank=1)
+            if ob_shape != (hidden_size,):
+                raise ValueError(f"Layer {layer_idx} attn.o.bias shape mismatch")
+            _pack_f32(f"layers.{layer_idx}.attn.o.bias", (ob_key,), ob_shape, ob_vals)
+
+        # 2-c. Attention LayerNorm (`layers.{i}.attn_ln.{weight,bias}` F32)
+        alnw_key, alnw_entry = lmap["attn_ln.weight"]
+        alnb_key, alnb_entry = lmap["attn_ln.bias"]
+        alnw_sh, alnw_vals = _validate_entry(alnw_key, alnw_entry, expected_rank=1)
+        alnb_sh, alnb_vals = _validate_entry(alnb_key, alnb_entry, expected_rank=1)
+        if alnw_sh != (hidden_size,) or alnb_sh != (hidden_size,):
+            raise ValueError(f"Layer {layer_idx} attn_ln shape mismatch")
+        _pack_f32(f"layers.{layer_idx}.attn_ln.weight", (alnw_key,), alnw_sh, alnw_vals)
+        _pack_f32(f"layers.{layer_idx}.attn_ln.bias", (alnb_key,), alnb_sh, alnb_vals)
+
+        # 2-d. MLP Up+Gate (`[up; gate]` canonical order)
+        if "up_gate.weight" in lmap or "gate_up.weight" in lmap:
+            is_gate_up_named = "gate_up.weight" in lmap
+            ug_slot = "gate_up" if is_gate_up_named else "up_gate"
+            ugw_key, ugw_entry = lmap[f"{ug_slot}.weight"]
+            ugw_sh, ugw_vals = _validate_entry(ugw_key, ugw_entry, expected_rank=2)
+            if ugw_sh != (2 * intermediate_size, hidden_size):
+                raise ValueError(
+                    f"Layer {layer_idx} {ug_slot}.weight shape {ugw_sh} != ({2 * intermediate_size}, {hidden_size})"
+                )
+            ugs_key, ugs_vals = _require_scale(ugw_key, 2 * intermediate_size, hidden_size)
+            if is_gate_up_named:
+                half_w = intermediate_size * hidden_size
+                half_s = intermediate_size * (hidden_size // SUBBLOCK_SIZE_DEFAULT)
+                ugw_vals = ugw_vals[half_w:] + ugw_vals[:half_w]
+                ugs_vals = ugs_vals[half_s:] + ugs_vals[:half_s]
+            ug_sources: tuple[str, ...] = (ugw_key, ugs_key)
+            has_ug_bias = f"{ug_slot}.bias" in lmap
+            if has_ug_bias:
+                ugb_key, ugb_entry = lmap[f"{ug_slot}.bias"]
+                ugb_sh, ugb_vals = _validate_entry(ugb_key, ugb_entry, expected_rank=1)
+                if ugb_sh != (2 * intermediate_size,):
+                    raise ValueError(f"Layer {layer_idx} mlp.up_gate.bias shape mismatch")
+                if is_gate_up_named:
+                    ugb_vals = ugb_vals[intermediate_size:] + ugb_vals[:intermediate_size]
+                ugb_sources: tuple[str, ...] = (ugb_key,)
+        else:
+            upw_key, upw_entry = lmap["up.weight"]
+            gw_key, gw_entry = lmap["gate.weight"]
+            upw_sh, upw_vals = _validate_entry(upw_key, upw_entry, expected_rank=2)
+            gw_sh, gw_vals = _validate_entry(gw_key, gw_entry, expected_rank=2)
+            if upw_sh != (intermediate_size, hidden_size) or gw_sh != (
+                intermediate_size,
+                hidden_size,
+            ):
+                raise ValueError(f"Layer {layer_idx} up/gate weight shape mismatch")
+            ups_key, ups_vals = _require_scale(upw_key, intermediate_size, hidden_size)
+            gs_key, gs_vals = _require_scale(gw_key, intermediate_size, hidden_size)
+            ugw_vals = upw_vals + gw_vals
+            ugs_vals = ups_vals + gs_vals
+            ug_sources = (upw_key, gw_key, ups_key, gs_key)
+            has_ug_bias = "up.bias" in lmap
+            if has_ug_bias:
+                upb_key, upb_entry = lmap["up.bias"]
+                gb_key, gb_entry = lmap["gate.bias"]
+                upb_sh, upb_vals = _validate_entry(upb_key, upb_entry, expected_rank=1)
+                gb_sh, gb_vals = _validate_entry(gb_key, gb_entry, expected_rank=1)
+                if upb_sh != (intermediate_size,) or gb_sh != (intermediate_size,):
+                    raise ValueError(f"Layer {layer_idx} up/gate bias shape mismatch")
+                ugb_vals = upb_vals + gb_vals
+                ugb_sources = (upb_key, gb_key)
+
+        _pack_quant_2d(
+            f"layers.{layer_idx}.mlp.up_gate.weight",
+            ug_sources,
+            2 * intermediate_size,
+            hidden_size,
+            ugw_vals,
+            ugs_vals,
+            ffn_scheme,
+        )
+        if has_ug_bias:
+            _pack_f32(
+                f"layers.{layer_idx}.mlp.up_gate.bias",
+                ugb_sources,
+                (2 * intermediate_size,),
+                ugb_vals,
+            )
+
+        # 2-e. MLP Down
+        dw_key, dw_entry = lmap["down.weight"]
+        dw_sh, dw_vals = _validate_entry(dw_key, dw_entry, expected_rank=2)
+        if dw_sh != (hidden_size, intermediate_size):
+            raise ValueError(
+                f"Layer {layer_idx} mlp.down.weight shape {dw_sh} != ({hidden_size}, {intermediate_size})"
+            )
+        ds_key, ds_vals = _require_scale(dw_key, hidden_size, intermediate_size)
+        _pack_quant_2d(
+            f"layers.{layer_idx}.mlp.down.weight",
+            (dw_key, ds_key),
+            hidden_size,
+            intermediate_size,
+            dw_vals,
+            ds_vals,
+            ffn_scheme,
+        )
+        has_down_bias = "down.bias" in lmap
+        if has_down_bias:
+            db_key, db_entry = lmap["down.bias"]
+            db_sh, db_vals = _validate_entry(db_key, db_entry, expected_rank=1)
+            if db_sh != (hidden_size,):
+                raise ValueError(f"Layer {layer_idx} mlp.down.bias shape mismatch")
+            _pack_f32(f"layers.{layer_idx}.mlp.down.bias", (db_key,), db_sh, db_vals)
+
+        # 2-f. MLP LayerNorm (`layers.{i}.mlp_ln.{weight,bias}` F32)
+        mlnw_key, mlnw_entry = lmap["mlp_ln.weight"]
+        mlnb_key, mlnb_entry = lmap["mlp_ln.bias"]
+        mlnw_sh, mlnw_vals = _validate_entry(mlnw_key, mlnw_entry, expected_rank=1)
+        mlnb_sh, mlnb_vals = _validate_entry(mlnb_key, mlnb_entry, expected_rank=1)
+        if mlnw_sh != (hidden_size,) or mlnb_sh != (hidden_size,):
+            raise ValueError(f"Layer {layer_idx} mlp_ln shape mismatch")
+        _pack_f32(f"layers.{layer_idx}.mlp_ln.weight", (mlnw_key,), mlnw_sh, mlnw_vals)
+        _pack_f32(f"layers.{layer_idx}.mlp_ln.bias", (mlnb_key,), mlnb_sh, mlnb_vals)
+
+        has_qkv_bias_all = has_qkv_bias
+        has_o_bias_all = has_o_bias
+        has_ug_bias_all = has_ug_bias
+        has_down_bias_all = has_down_bias
+
+    unused_scales = sorted(set(scale_by_weight_key.keys()) - consumed_scale_weight_keys)
+    if unused_scales:
+        raise ValueError(f"Unconsumed quant_scales detected (Fail-Loud): {unused_scales}")
+
+    metadata: dict[str, Any] = {
+        "general.architecture": gguf_str(GGUF_ARCHITECTURE_NAME),
+        "general.name": gguf_str(model_name),
+        "general.alignment": gguf_u32(GGUF_DEFAULT_ALIGNMENT),
+        "general.quantization_version": gguf_u32(2),
+        "gte.vocab_size": gguf_u32(vocab_size),
+        "gte.hidden_size": gguf_u32(hidden_size),
+        "gte.num_hidden_layers": gguf_u32(num_layers),
+        "gte.num_attention_heads": gguf_u32(num_heads),
+        "gte.intermediate_size": gguf_u32(intermediate_size),
+        "gte.max_position_embeddings": gguf_u32(max_position_embeddings),
+        "gte.type_vocab_size": gguf_u32(type_vocab_size),
+        "gte.layer_norm_eps": gguf_f32(layer_norm_eps),
+        "gte.rope_theta": gguf_f32(rope_theta),
+        "gte.rope_scaling_type": gguf_str("none"),
+        "gte.rope_scaling_factor": gguf_f32(1.0),
+        "gte.rope_style": gguf_str("neox"),
+        "gte.has_rope": gguf_bool(bool(has_rope)),
+        "gte.hidden_act": gguf_str(hidden_act),
+        "gte.layer_norm_type": gguf_str(resolved_ln_type),
+        "gte.unpad_inputs": gguf_bool(bool(unpad_inputs)),
+        "gte.pack_qkv": gguf_bool(True),
+        "gte.pack_up_gate": gguf_bool(True),
+        "gte.qkv_order": gguf_str("q,k,v"),
+        "gte.up_gate_order": gguf_str("up,gate"),
+        "gte.has_position_embeddings": gguf_bool(False),
+        "gte.has_token_type_embeddings": gguf_bool(has_token_type_emb),
+        "gte.has_qkv_bias": gguf_bool(has_qkv_bias_all),
+        "gte.has_o_bias": gguf_bool(has_o_bias_all),
+        "gte.has_up_gate_bias": gguf_bool(has_ug_bias_all),
+        "gte.has_down_bias": gguf_bool(has_down_bias_all),
+        "gte.pooling_mode": gguf_str("cls"),
+        "gte.normalize_eps": gguf_f32(1.0e-12),
+        "gte.early_layer_cutoff": gguf_u32(early_layer_cutoff),
+    }
+
+    written_path = write_gguf_v3(
+        output_gguf_path,
+        metadata=metadata,
+        tensors=payloads,
+        alignment=GGUF_DEFAULT_ALIGNMENT,
+    )
+    parsed_header = read_gguf_v3_header(written_path)
+    sha256_hex = compute_file_sha256(written_path)
+    elapsed_sec = time.perf_counter() - started
+
+    quant_records = [rec for rec in parity_records if rec.scheme != "FP32"]
+    min_quant_cos = min((rec.cosine_similarity for rec in quant_records), default=1.0)
+    mean_quant_cos = (
+        sum(rec.cosine_similarity for rec in quant_records) / float(len(quant_records))
+        if quant_records
+        else 1.0
+    )
+    max_quant_abs_err = max((rec.max_abs_error for rec in quant_records), default=0.0)
+
+    bytes_by_type: dict[str, int] = {}
+    counts_by_type: dict[str, int] = {}
+    for rec in parity_records:
+        bytes_by_type[rec.ggml_type_name] = (
+            bytes_by_type.get(rec.ggml_type_name, 0) + rec.byte_size
+        )
+        counts_by_type[rec.ggml_type_name] = counts_by_type.get(rec.ggml_type_name, 0) + 1
+
+    report: dict[str, Any] = {
+        "schema_version": "1.0.0-phase3a-gguf-export",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "source_checkpoint_path": None,
+        "exported_from_step": 0,
+        "exported_from_epoch": 0,
+        "gguf_path": str(written_path),
+        "gguf_version": parsed_header.version,
+        "alignment": parsed_header.alignment,
+        "file_size_bytes": parsed_header.file_size_bytes,
+        "file_size_mib": round(float(parsed_header.file_size_bytes) / float(1024 * 1024), 4),
+        "sha256": sha256_hex,
+        "tensor_count": parsed_header.tensor_count,
+        "metadata_kv_count": parsed_header.metadata_kv_count,
+        "tensor_counts_by_ggml_type": counts_by_type,
+        "tensor_bytes_by_ggml_type": bytes_by_type,
+        "quantized_reconstruction_summary": {
+            "num_quantized_tensors": len(quant_records),
+            "min_required_cosine_similarity": min_cosine_similarity,
+            "min_cosine_similarity": min_quant_cos,
+            "mean_cosine_similarity": mean_quant_cos,
+            "max_abs_error": max_quant_abs_err,
+            "all_passed": bool(min_quant_cos >= min_cosine_similarity),
+        },
+        "architecture_metadata": parsed_header.metadata,
+        "skipped_constant_buffers": skipped_buffers,
+        "elapsed_sec": round(elapsed_sec, 4),
+        "tensors": [asdict(rec) for rec in parity_records],
+    }
+    if report_output_path is not None:
+        saved_rep = save_json_atomic_stdlib(report, report_output_path)
+        report["report_path"] = str(saved_rep)
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -1532,7 +2327,9 @@ def _extract_architecture_spec_from_model_and_state(
         layer_norm_type = _detect_layer_norm_placement_from_backbone(backbone_model, master_weights)
     else:
         has_pre_ln_names = any("input_layernorm" in k for k in master_weights)
-        has_post_ln_names = any("attn_ln" in k or "mlp_ln" in k for k in master_weights)
+        has_post_ln_names = any(
+            any(marker in k for marker in _POST_LN_KEY_SUBSTRINGS) for k in master_weights
+        )
         if has_pre_ln_names and not has_post_ln_names:
             layer_norm_type = "pre"
 
@@ -1579,14 +2376,19 @@ def _detect_layer_norm_placement_from_backbone(
         try:
             src = inspect.getsource(type(layer0).forward)
             compact = re.sub(r"\s+", "", src)
-            if "attn_ln(" in compact or "layernorm(hidden_states+" in compact.lower():
+            if (
+                "attn_ln(" in compact
+                or "post_mlp_layernorm(" in compact
+                or "post_feedforward_layernorm(" in compact
+                or "layernorm(hidden_states+" in compact.lower()
+            ):
                 return "post"
             if "self_attn(self.input_layernorm(" in compact or "attention(self.input_layernorm(" in compact:
                 return "pre"
         except (OSError, TypeError):
             pass
 
-    if any("attn_ln" in k or "mlp_ln" in k for k in master_weights):
+    if any(any(marker in k for marker in _POST_LN_KEY_SUBSTRINGS) for k in master_weights):
         return "post"
     if any("input_layernorm" in k for k in master_weights):
         return "pre"
@@ -1699,60 +2501,12 @@ def export_phase2_checkpoint_to_gguf(
     intermediate_size = int(config.model.ffn_dim)
     q_cfg = config.quantization
 
-    # Map every scale key -> paired weight key and ensure zero orphan scales (Fail-Loud).
-    scale_by_weight_key: dict[str, tuple[str, torch.Tensor]] = {}
-    for scale_key, scale_tensor in quant_scales.items():
-        if scale_key.endswith(".group_scales"):
-            paired_w = f"{scale_key[:-len('.group_scales')]}.weight"
-        elif scale_key.endswith(".quant_scale"):
-            paired_w = f"{scale_key[:-len('.quant_scale')]}.weight"
-        else:
-            raise ValueError(f"Unrecognized quant_scales key format (Fail-Loud): {scale_key!r}")
-        if paired_w not in master_weights:
-            raise ValueError(
-                f"Orphan quant_scales entry {scale_key!r} without master_weights[{paired_w!r}]"
-            )
-        scale_by_weight_key[paired_w] = (scale_key, scale_tensor)
-
-    emb_slots: dict[str, tuple[str, torch.Tensor]] = {}
-    layer_slots: list[dict[str, tuple[str, torch.Tensor]]] = [{} for _ in range(num_layers)]
-    skipped_buffers: list[str] = []
-    unclassified_keys: list[str] = []
-
-    for key, tensor in master_weights.items():
-        classified = classify_master_weight_key(key, num_layers)
-        if classified is None:
-            unclassified_keys.append(key)
-            continue
-        cat, layer_idx, slot, kind = classified
-        if cat == "buffer":
-            skipped_buffers.append(key)
-            continue
-        slot_id = f"{slot}.{kind}"
-        if cat == "embedding":
-            if slot_id in emb_slots:
-                raise ValueError(
-                    f"Duplicate embedding tensor slot {slot_id!r}: {emb_slots[slot_id][0]!r} vs {key!r}"
-                )
-            emb_slots[slot_id] = (key, tensor)
-        elif cat == "layer":
-            assert layer_idx is not None
-            if slot_id in layer_slots[layer_idx]:
-                raise ValueError(
-                    f"Duplicate layer {layer_idx} slot {slot_id!r}: "
-                    f"{layer_slots[layer_idx][slot_id][0]!r} vs {key!r}"
-                )
-            layer_slots[layer_idx][slot_id] = (key, tensor)
-
-    if unclassified_keys:
-        raise ValueError(
-            f"Unclassified master_weights tensor(s) detected during GGUF export (Fail-Loud): "
-            f"{sorted(unclassified_keys)}"
-        )
-
-    for required_emb in ("word_embeddings.weight", "LayerNorm.weight", "LayerNorm.bias"):
-        if required_emb not in emb_slots:
-            raise ValueError(f"Missing required embedding tensor slot: {required_emb!r}")
+    # Map every scale key -> paired weight key and validate canonical embedding/layer slots (Fail-Loud).
+    scale_by_weight_key = _pair_and_validate_quant_scales(master_weights, quant_scales)
+    emb_slots, layer_slots, skipped_buffers = organize_and_validate_master_weight_slots(
+        master_weights,
+        num_layers,
+    )
 
     arch_spec = _extract_architecture_spec_from_model_and_state(
         config=config,

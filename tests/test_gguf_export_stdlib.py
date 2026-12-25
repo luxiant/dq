@@ -33,6 +33,7 @@ from dq_embedder.gguf_export import (
     dequantize_kquant_bytes_stdlib,
     dequantize_q3_k_block,
     dequantize_q4_k_block,
+    export_master_weights_to_gguf_stdlib,
     f16_bits_to_f32,
     f32_to_f16_bits,
     fake_quantize_lsq_superblock_stdlib,
@@ -40,6 +41,7 @@ from dq_embedder.gguf_export import (
     gguf_f32,
     gguf_str,
     gguf_u32,
+    organize_and_validate_master_weight_slots,
     pack_f32_flat_stdlib,
     pack_kquant_flat_stdlib,
     pack_q3_k_block,
@@ -47,6 +49,7 @@ from dq_embedder.gguf_export import (
     pack_q4_k_block,
     pack_q4_k_scales_mins,
     read_gguf_v3_header,
+    run_reference_gte_forward_stdlib,
     select_multilingual_golden_texts,
     unpack_q3_k_scales,
     unpack_q4_k_scales_mins,
@@ -276,16 +279,40 @@ class GgufExportStdlibTests(unittest.TestCase):
             ("embedding", None, "token_type_embeddings", "weight"),
         )
         self.assertEqual(
-            classify_master_weight_key("layers.0.self_attn.q_proj.weight", 12),
-            ("layer", 0, "q", "weight"),
+            classify_master_weight_key("embeddings.LayerNorm.weight", 12),
+            ("embedding", None, "LayerNorm", "weight"),
         )
+        self.assertEqual(
+            classify_master_weight_key("embeddings.LayerNorm.bias", 12),
+            ("embedding", None, "LayerNorm", "bias"),
+        )
+        for proj_name, slot in (
+            ("q_proj", "q"),
+            ("k_proj", "k"),
+            ("v_proj", "v"),
+            ("o_proj", "o"),
+        ):
+            for kind in ("weight", "bias"):
+                self.assertEqual(
+                    classify_master_weight_key(f"layers.0.self_attn.{proj_name}.{kind}", 12),
+                    ("layer", 0, slot, kind),
+                )
         self.assertEqual(
             classify_master_weight_key("encoder.layer.3.attention.qkv_proj.bias", 12),
             ("layer", 3, "qkv", "bias"),
         )
+        for mlp_proj, slot in (
+            ("up_proj", "up"),
+            ("gate_proj", "gate"),
+            ("down_proj", "down"),
+        ):
+            self.assertEqual(
+                classify_master_weight_key(f"layers.11.mlp.{mlp_proj}.weight", 12),
+                ("layer", 11, slot, "weight"),
+            )
         self.assertEqual(
-            classify_master_weight_key("layers.11.mlp.up_proj.weight", 12),
-            ("layer", 11, "up", "weight"),
+            classify_master_weight_key("layers.11.mlp.down_proj.bias", 12),
+            ("layer", 11, "down", "bias"),
         )
         self.assertEqual(
             classify_master_weight_key("encoder.layer.9.mlp.up_gate_proj.weight", 12),
@@ -295,13 +322,301 @@ class GgufExportStdlibTests(unittest.TestCase):
             classify_master_weight_key("layers.5.attn_ln.weight", 12),
             ("layer", 5, "attn_ln", "weight"),
         )
+        # transformers >= 5.18 native GteModel Post-LN LayerNorm keys
+        for kind in ("weight", "bias"):
+            self.assertEqual(
+                classify_master_weight_key(f"layers.4.post_attention_layernorm.{kind}", 12),
+                ("layer", 4, "attn_ln", kind),
+            )
+            for mlp_ln_alias in (
+                "post_mlp_layernorm",
+                "post_feedforward_layernorm",
+                "post_ffn_layernorm",
+                "mlp_layernorm",
+                "ffn_layernorm",
+                "feedforward_layernorm",
+                "mlp_layer_norm",
+                "ffn_layer_norm",
+                "mlp_ln",
+                "final_layer_norm",
+                "output.LayerNorm",
+            ):
+                self.assertEqual(
+                    classify_master_weight_key(f"layers.4.{mlp_ln_alias}.{kind}", 12),
+                    ("layer", 4, "mlp_ln", kind),
+                )
+        self.assertEqual(
+            classify_master_weight_key("backbone.layers.7.post_mlp_layernorm.weight", 12),
+            ("layer", 7, "mlp_ln", "weight"),
+        )
 
         # Unclassified / out-of-range / unstripped heads must return None to trigger Fail-Loud
         self.assertIsNone(classify_master_weight_key("pooler.dense.weight", 12))
         self.assertIsNone(classify_master_weight_key("classifier.weight", 12))
         self.assertIsNone(classify_master_weight_key("embeddings.position_embeddings.weight", 12))
         self.assertIsNone(classify_master_weight_key("layers.12.self_attn.q_proj.weight", 12))
+        self.assertIsNone(classify_master_weight_key("layers.0.post_mlp_layernorm.group_scales", 12))
         self.assertIsNone(classify_master_weight_key("rogue_module.weight", 12))
+
+    def test_export_transformers_v518_gtemodel_keys_to_gguf_and_fail_loud_guards(self) -> None:
+        rng = random.Random(20261225)
+        vocab_size = 32
+        hidden_size = 256
+        intermediate_size = 512
+        num_layers = 2
+        num_heads = 4
+
+        master_weights: dict[str, tuple[tuple[int, ...], list[float]]] = {}
+        quant_scales: dict[str, tuple[tuple[int, ...], list[float]]] = {}
+
+        def _add_quant_matrix(key_prefix: str, rows: int, cols: int) -> None:
+            master_weights[f"{key_prefix}.weight"] = (
+                (rows, cols),
+                [rng.gauss(0.0, 0.05) for _ in range(rows * cols)],
+            )
+            quant_scales[f"{key_prefix}.group_scales"] = (
+                (rows, cols // 32),
+                [rng.uniform(0.009, 0.032) for _ in range(rows * (cols // 32))],
+            )
+
+        # Embeddings + constant buffer matching transformers >= 5.18 GteModel
+        _add_quant_matrix("embeddings.word_embeddings", vocab_size, hidden_size)
+        master_weights["embeddings.token_type_embeddings.weight"] = (
+            (1, hidden_size),
+            [rng.uniform(-0.02, 0.02) for _ in range(hidden_size)],
+        )
+        master_weights["embeddings.LayerNorm.weight"] = (
+            (hidden_size,),
+            [1.0 + 0.0005 * float(i) for i in range(hidden_size)],
+        )
+        master_weights["embeddings.LayerNorm.bias"] = (
+            (hidden_size,),
+            [-0.0002 * float(i) for i in range(hidden_size)],
+        )
+        master_weights["embeddings.token_type_ids"] = ((1, 512), [0.0] * 512)
+
+        expected_attn_ln_w: dict[int, list[float]] = {}
+        expected_attn_ln_b: dict[int, list[float]] = {}
+        expected_mlp_ln_w: dict[int, list[float]] = {}
+        expected_mlp_ln_b: dict[int, list[float]] = {}
+
+        for layer_i in range(num_layers):
+            for attn_proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                prefix = f"layers.{layer_i}.self_attn.{attn_proj}"
+                _add_quant_matrix(prefix, hidden_size, hidden_size)
+                master_weights[f"{prefix}.bias"] = (
+                    (hidden_size,),
+                    [rng.uniform(-0.02, 0.02) for _ in range(hidden_size)],
+                )
+
+            # Distinct FP32 markers so any attn_ln <-> mlp_ln swap is caught bit-for-bit
+            attn_w = [1.125 + 0.125 * float(layer_i) + float(d) / 2048.0 for d in range(hidden_size)]
+            attn_b = [0.03125 * float(layer_i + 1) + float(d) / 4096.0 for d in range(hidden_size)]
+            mlp_w = [0.875 - 0.0625 * float(layer_i) - float(d) / 2048.0 for d in range(hidden_size)]
+            mlp_b = [-0.046875 * float(layer_i + 1) - float(d) / 4096.0 for d in range(hidden_size)]
+            expected_attn_ln_w[layer_i] = list(
+                struct.unpack(f"<{hidden_size}f", pack_f32_flat_stdlib(attn_w))
+            )
+            expected_attn_ln_b[layer_i] = list(
+                struct.unpack(f"<{hidden_size}f", pack_f32_flat_stdlib(attn_b))
+            )
+            expected_mlp_ln_w[layer_i] = list(
+                struct.unpack(f"<{hidden_size}f", pack_f32_flat_stdlib(mlp_w))
+            )
+            expected_mlp_ln_b[layer_i] = list(
+                struct.unpack(f"<{hidden_size}f", pack_f32_flat_stdlib(mlp_b))
+            )
+
+            master_weights[f"layers.{layer_i}.post_attention_layernorm.weight"] = (
+                (hidden_size,),
+                attn_w,
+            )
+            master_weights[f"layers.{layer_i}.post_attention_layernorm.bias"] = (
+                (hidden_size,),
+                attn_b,
+            )
+
+            # GteMLP: split up_proj/gate_proj (no bias) + down_proj (with bias) + post_mlp_layernorm
+            _add_quant_matrix(f"layers.{layer_i}.mlp.up_proj", intermediate_size, hidden_size)
+            _add_quant_matrix(f"layers.{layer_i}.mlp.gate_proj", intermediate_size, hidden_size)
+            _add_quant_matrix(f"layers.{layer_i}.mlp.down_proj", hidden_size, intermediate_size)
+            master_weights[f"layers.{layer_i}.mlp.down_proj.bias"] = (
+                (hidden_size,),
+                [rng.uniform(-0.02, 0.02) for _ in range(hidden_size)],
+            )
+            master_weights[f"layers.{layer_i}.post_mlp_layernorm.weight"] = (
+                (hidden_size,),
+                mlp_w,
+            )
+            master_weights[f"layers.{layer_i}.post_mlp_layernorm.bias"] = (
+                (hidden_size,),
+                mlp_b,
+            )
+
+        emb_slots, layer_slots, skipped = organize_and_validate_master_weight_slots(
+            master_weights,
+            num_layers,
+        )
+        self.assertIn("LayerNorm.weight", emb_slots)
+        self.assertEqual(skipped, ["embeddings.token_type_ids"])
+        for layer_i in range(num_layers):
+            self.assertEqual(
+                layer_slots[layer_i]["attn_ln.weight"][0],
+                f"layers.{layer_i}.post_attention_layernorm.weight",
+            )
+            self.assertEqual(
+                layer_slots[layer_i]["mlp_ln.weight"][0],
+                f"layers.{layer_i}.post_mlp_layernorm.weight",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            gguf_path = Path(tmp_dir) / "gte_v518.gguf"
+            report = export_master_weights_to_gguf_stdlib(
+                master_weights,
+                quant_scales,
+                gguf_path,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                num_layers=num_layers,
+                num_heads=num_heads,
+                early_layer_cutoff=1,
+            )
+            self.assertTrue(report["quantized_reconstruction_summary"]["all_passed"])
+
+            header = read_gguf_v3_header(gguf_path)
+            self.assertEqual(header.metadata["gte.layer_norm_type"], "post")
+            self.assertTrue(header.metadata["gte.has_qkv_bias"])
+            self.assertTrue(header.metadata["gte.has_o_bias"])
+            self.assertFalse(header.metadata["gte.has_up_gate_bias"])
+            self.assertTrue(header.metadata["gte.has_down_bias"])
+
+            info_by_name = {t.name: t for t in header.tensors}
+            rec_by_name = {rec["canonical_name"]: rec for rec in report["tensors"]}
+            raw_bytes = gguf_path.read_bytes()
+
+            def _read_f32_tensor(name: str) -> list[float]:
+                t_info = info_by_name[name]
+                self.assertEqual(t_info.ggml_type, GGML_TYPE_F32)
+                start = header.tensor_data_offset + t_info.offset
+                chunk = raw_bytes[start : start + t_info.byte_size]
+                numel = 1
+                for dim in t_info.dims:
+                    numel *= dim
+                return list(struct.unpack(f"<{numel}f", chunk))
+
+            self.assertEqual(info_by_name["embeddings.LayerNorm.weight"].ggml_type, GGML_TYPE_F32)
+            self.assertEqual(info_by_name["embeddings.LayerNorm.bias"].ggml_type, GGML_TYPE_F32)
+            self.assertEqual(info_by_name["layers.0.mlp.up_gate.weight"].ggml_type, GGML_TYPE_Q4_K)
+            self.assertEqual(info_by_name["layers.1.mlp.up_gate.weight"].ggml_type, GGML_TYPE_Q3_K)
+
+            for layer_i in range(num_layers):
+                aln_w_name = f"layers.{layer_i}.attn_ln.weight"
+                aln_b_name = f"layers.{layer_i}.attn_ln.bias"
+                mln_w_name = f"layers.{layer_i}.mlp_ln.weight"
+                mln_b_name = f"layers.{layer_i}.mlp_ln.bias"
+
+                self.assertEqual(
+                    rec_by_name[aln_w_name]["source_names"],
+                    (f"layers.{layer_i}.post_attention_layernorm.weight",),
+                )
+                self.assertEqual(rec_by_name[aln_w_name]["ggml_type_name"], "F32")
+                self.assertEqual(
+                    rec_by_name[mln_w_name]["source_names"],
+                    (f"layers.{layer_i}.post_mlp_layernorm.weight",),
+                )
+                self.assertEqual(rec_by_name[mln_w_name]["ggml_type_name"], "F32")
+
+                self.assertEqual(_read_f32_tensor(aln_w_name), expected_attn_ln_w[layer_i])
+                self.assertEqual(_read_f32_tensor(aln_b_name), expected_attn_ln_b[layer_i])
+                self.assertEqual(_read_f32_tensor(mln_w_name), expected_mlp_ln_w[layer_i])
+                self.assertEqual(_read_f32_tensor(mln_b_name), expected_mlp_ln_b[layer_i])
+
+            # Alias equivalence: post_feedforward_layernorm / ffn_layernorm must produce identical GGUF bytes
+            alias_weights = dict(master_weights)
+            for layer_i, alias in ((0, "post_feedforward_layernorm"), (1, "ffn_layernorm")):
+                for kind in ("weight", "bias"):
+                    alias_weights[f"layers.{layer_i}.{alias}.{kind}"] = alias_weights.pop(
+                        f"layers.{layer_i}.post_mlp_layernorm.{kind}"
+                    )
+            alias_gguf_path = Path(tmp_dir) / "gte_alias.gguf"
+            alias_report = export_master_weights_to_gguf_stdlib(
+                alias_weights,
+                quant_scales,
+                alias_gguf_path,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                num_layers=num_layers,
+                num_heads=num_heads,
+                early_layer_cutoff=1,
+            )
+            self.assertEqual(alias_report["sha256"], report["sha256"])
+
+            # End-to-end forward pass over exported GGUF tensors
+            dequantized_map: dict[str, list[float]] = {}
+            for t_info in header.tensors:
+                start = header.tensor_data_offset + t_info.offset
+                t_bytes = raw_bytes[start : start + t_info.byte_size]
+                if t_info.ggml_type == GGML_TYPE_Q4_K:
+                    dequantized_map[t_info.name] = dequantize_kquant_bytes_stdlib(t_bytes, "Q4_K")
+                elif t_info.ggml_type == GGML_TYPE_Q3_K:
+                    dequantized_map[t_info.name] = dequantize_kquant_bytes_stdlib(t_bytes, "Q3_K")
+                else:
+                    numel = 1
+                    for d in t_info.dims:
+                        numel *= d
+                    dequantized_map[t_info.name] = list(struct.unpack(f"<{numel}f", t_bytes))
+
+            cls_vec, _emb8, _l0_8 = run_reference_gte_forward_stdlib(
+                dequantized_map,
+                header.metadata,
+                [1, 5, 9, 14, 2],
+                [1, 1, 1, 1, 1],
+                [0, 0, 0, 0, 0],
+            )
+            self.assertEqual(len(cls_vec), hidden_size)
+            self.assertAlmostEqual(math.sqrt(sum(v * v for v in cls_vec)), 1.0, places=5)
+
+            # Fail-Loud guard 1: missing layers.{i}.mlp_ln.{weight,bias}
+            missing_mlp_ln = dict(master_weights)
+            missing_mlp_ln.pop("layers.1.post_mlp_layernorm.weight")
+            with self.assertRaisesRegex(ValueError, r"layers\.1\.mlp_ln\.weight"):
+                export_master_weights_to_gguf_stdlib(
+                    missing_mlp_ln,
+                    quant_scales,
+                    Path(tmp_dir) / "fail_missing_mlp_ln.gguf",
+                    hidden_size=hidden_size,
+                    intermediate_size=intermediate_size,
+                    num_layers=num_layers,
+                    num_heads=num_heads,
+                )
+
+            # Fail-Loud guard 2: missing layers.{i}.attn_ln.{weight,bias}
+            missing_attn_ln = dict(master_weights)
+            missing_attn_ln.pop("layers.0.post_attention_layernorm.bias")
+            with self.assertRaisesRegex(ValueError, r"layers\.0\.attn_ln\.bias"):
+                organize_and_validate_master_weight_slots(missing_attn_ln, num_layers)
+
+            # Fail-Loud guard 3: duplicate mlp_ln aliases in the same layer
+            dup_mlp_ln = dict(master_weights)
+            dup_mlp_ln["layers.0.mlp_layernorm.weight"] = dup_mlp_ln[
+                "layers.0.post_mlp_layernorm.weight"
+            ]
+            with self.assertRaisesRegex(ValueError, r"Duplicate layer 0 slot 'mlp_ln\.weight'"):
+                organize_and_validate_master_weight_slots(dup_mlp_ln, num_layers)
+
+            # Fail-Loud guard 4: unconsumed quant_scales attached to FP32 LayerNorm
+            bad_scales = dict(quant_scales)
+            bad_scales["layers.0.post_mlp_layernorm.group_scales"] = ((hidden_size, 8), [0.01] * (hidden_size * 8))
+            with self.assertRaisesRegex(ValueError, "Unconsumed quant_scales"):
+                export_master_weights_to_gguf_stdlib(
+                    master_weights,
+                    bad_scales,
+                    Path(tmp_dir) / "fail_ln_scale.gguf",
+                    hidden_size=hidden_size,
+                    intermediate_size=intermediate_size,
+                    num_layers=num_layers,
+                    num_heads=num_heads,
+                )
 
     def test_select_multilingual_golden_texts_18_langs_24_samples(self) -> None:
         seen = (
